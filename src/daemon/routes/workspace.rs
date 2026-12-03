@@ -209,7 +209,8 @@ async fn catalogue(
                 "description": member.meta.description,
                 "owner": member.owner(),
                 "tags": member.meta.tags,
-                "depends_on": member.meta.depends_on,
+                // Bazel's edges too, under `build_backend: bazel`/`mixed`.
+                "depends_on": workspace.effective_depends_on(member),
                 "workflows": workflows,
             })
         })

@@ -324,6 +324,7 @@ fn config() -> crate::config::CiabattaConfig {
         }),
         ai: Some(ai()),
         cache: Some(cache()),
+        build_backend: Some(crate::workspace::bazel::BuildBackend::Bazel),
     }
 }
 

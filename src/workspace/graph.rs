@@ -738,7 +738,20 @@ pub fn build_many(
         }
     }
 
-    let order = topological_order(&deps)?;
+    let order = topological_order(&deps).map_err(|e| match workspace.build_backend {
+        super::bazel::BuildBackend::Ciabatta => e,
+        backend => e.context(format!(
+            "build_backend is '{}': edges between sub-workspaces come from Bazel's build graph{}, \
+             so a cycle here means targets in these sub-workspaces depend on each other \
+             (often through a package that belongs to the root). Move those targets, or nest \
+             a sub-workspace around them.",
+            backend.as_str(),
+            match backend {
+                super::bazel::BuildBackend::Mixed => " as well as from depends_on / needs",
+                _ => "",
+            }
+        )),
+    })?;
     let mut graph = compile(
         workspace,
         workflows,
@@ -835,24 +848,43 @@ fn resolve<'a>(workspace: &'a Workspace, unit: &UnitId) -> Result<(&'a Member, &
 
 /// The units a given unit depends on: its `[workspace] depends_on` (which
 /// applies to every workflow the member defines) plus the workflow's own
-/// `needs`.
+/// `needs` — or, under `build_backend: bazel`, what Bazel's build graph says
+/// in their place, and under `mixed` both. See [`super::bazel`].
 pub(crate) fn unit_dependencies(workspace: &Workspace, unit: &UnitId) -> Result<Vec<UnitId>> {
     let (member, workflow) = resolve(workspace, unit)?;
     let mut out: Vec<UnitId> = Vec::new();
+    let backend = workspace.build_backend;
 
     // Sub-workspace-level dependencies are the "we always need these first"
     // declaration; a member that doesn't happen to define this workflow simply
     // has nothing to contribute to it.
-    for spec in &member.meta.depends_on {
-        if let Some(dep) = parse_dependency(workspace, unit, spec, false)? {
-            push_unique(&mut out, dep);
+    if backend.uses_declarations() {
+        for spec in &member.meta.depends_on {
+            if let Some(dep) = parse_dependency(workspace, unit, spec, false)? {
+                push_unique(&mut out, dep);
+            }
         }
     }
     // Workflow-level `needs` name a specific thing to run, so a missing target
-    // is a mistake worth reporting rather than a silent no-op.
+    // is a mistake worth reporting rather than a silent no-op. Under Bazel
+    // alone only `self:` ones still count: ordering workflows within one
+    // sub-workspace is something Bazel has no way to say.
     for spec in &workflow.needs {
+        if !backend.uses_declarations() && !spec.trim().starts_with("self:") {
+            continue;
+        }
         if let Some(dep) = parse_dependency(workspace, unit, spec, true)? {
             push_unique(&mut out, dep);
+        }
+    }
+    // Bazel's edges mean what a bare `depends_on` entry means: that member's
+    // workflow of the same name, when it has one.
+    if backend.uses_bazel() {
+        let deps = workspace.bazel_dependencies()?;
+        for name in deps.get(&member.name).into_iter().flatten() {
+            if let Some(dep) = parse_dependency(workspace, unit, name, false)? {
+                push_unique(&mut out, dep);
+            }
         }
     }
 
@@ -1472,6 +1504,90 @@ mod tests {
         let dir = member.join(CIABATTA_DIR).join(super::super::WORKFLOWS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(format!("{name}.toml")), body).unwrap();
+    }
+
+    /// Three packages where Bazel and the declarations disagree: `web`
+    /// declares `proto`, Bazel says `web` uses `api`, `api` uses `proto`.
+    fn bazel_trio(name: &str, backend: &str) -> Workspace {
+        let root = scratch(name);
+        member(
+            &root,
+            ".",
+            &format!("build_backend = \"{backend}\"\n[workspace]\numbrella = true\n"),
+        );
+        for (rel, extra) in [
+            ("api", ""),
+            ("proto", ""),
+            ("web", "depends_on = [\"proto\"]\n"),
+        ] {
+            let dir = member(
+                &root,
+                rel,
+                &format!("[workspace]\nname = \"{rel}\"\n{extra}"),
+            );
+            workflow(
+                &dir,
+                "build",
+                "[[steps]]\nname = \"compile\"\nrun = \"true\"\n",
+            );
+            workflow(
+                &dir,
+                "lint",
+                "[[steps]]\nname = \"check\"\nrun = \"true\"\nneeds = []\n",
+            );
+        }
+        let ws = Workspace::load(&root).unwrap();
+        ws.assume_bazel_dependencies(
+            [
+                ("web".to_string(), vec!["api".to_string()]),
+                ("api".to_string(), vec!["proto".to_string()]),
+            ]
+            .into(),
+        );
+        ws
+    }
+
+    fn needs_of(graph: &WorkflowGraph, step: &str) -> Vec<String> {
+        graph
+            .steps
+            .iter()
+            .find(|s| s.name == step)
+            .map(|s| s.needs.clone())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn under_bazel_the_edges_come_from_bazel_and_declarations_are_ignored() {
+        let ws = bazel_trio("bazel_only", "bazel");
+        assert_eq!(ws.build_backend, super::super::bazel::BuildBackend::Bazel);
+        let graph = build(&ws, "build", &Selection::default()).unwrap();
+        assert_eq!(needs_of(&graph, "web:compile"), ["api:compile"]);
+        assert_eq!(needs_of(&graph, "api:compile"), ["proto:compile"]);
+        assert!(needs_of(&graph, "proto:compile").is_empty());
+        let web = ws.member("web").unwrap();
+        assert_eq!(ws.effective_depends_on(web), ["api"]);
+    }
+
+    #[test]
+    fn mixed_takes_bazel_and_the_declarations_together() {
+        let ws = bazel_trio("bazel_mixed", "mixed");
+        let graph = build(&ws, "build", &Selection::default()).unwrap();
+        let mut web = needs_of(&graph, "web:compile");
+        web.sort();
+        assert_eq!(web, ["api:compile", "proto:compile"]);
+        // Bazel's edges, like a bare `depends_on`, mean the same-named workflow.
+        let lint = build(&ws, "lint", &Selection::default()).unwrap();
+        let mut web = needs_of(&lint, "web:check");
+        web.sort();
+        assert_eq!(web, ["api:check", "proto:check"]);
+    }
+
+    #[test]
+    fn the_default_backend_never_asks_bazel() {
+        let ws = bazel_trio("bazel_default", "ciabatta");
+        let graph = build(&ws, "build", &Selection::default()).unwrap();
+        assert_eq!(needs_of(&graph, "web:compile"), ["proto:compile"]);
+        assert!(needs_of(&graph, "api:compile").is_empty());
     }
 
     /// A → B: the motivating example. `api`'s build needs `proto`'s generated

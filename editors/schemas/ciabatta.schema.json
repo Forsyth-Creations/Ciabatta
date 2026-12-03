@@ -204,6 +204,12 @@
       "$ref": "./common.schema.json#/$defs/cache",
       "description": "Build caching for this workspace. Per-workflow `cache:` blocks narrow it; the `remote:` server belongs here, since that is one endpoint per checkout rather than a property of any one build."
     },
+    "build_backend": {
+      "type": "string",
+      "enum": ["ciabatta", "bazel", "mixed"],
+      "default": "ciabatta",
+      "description": "Where the edges between sub-workspaces come from. `ciabatta` (the default): `depends_on` and `needs`. `bazel`: Bazel's build graph (`bazel query`), each package belonging to the sub-workspace whose directory holds it; `depends_on` and cross-workspace `needs` are ignored, `self:` needs still order workflows within a sub-workspace. `mixed`: both. Read from the monorepo root's config only; needs a MODULE.bazel (or WORKSPACE) at or above the root."
+    },
     "analyze": {
       "type": "object",
       "description": "Optional inputs for `ciabatta analyze` (paths relative to the project root).",

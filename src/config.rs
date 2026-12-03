@@ -70,6 +70,12 @@ pub struct CiabattaConfig {
     /// [`crate::cache`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache: Option<crate::cache::CacheConfig>,
+    /// Where the edges between sub-workspaces come from: `ciabatta` (the
+    /// default — `depends_on` and `needs`), `bazel` (Bazel's build graph), or
+    /// `mixed` (both). Read from the monorepo root's config only. See
+    /// [`crate::workspace::bazel`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_backend: Option<crate::workspace::bazel::BuildBackend>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]

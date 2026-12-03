@@ -356,6 +356,29 @@ impl GuiState {
                     push_log(&mut r.logs, &mut r.dropped_logs, line);
                 }
             }
+            // `--respawn`: back to waiting, with a line saying why.
+            ProgressUpdate::StepReset {
+                workflow,
+                step,
+                reason,
+            } => {
+                if let Some(r) = self.recipe_mut(&workflow) {
+                    if let Some(s) = r.step_mut(&step) {
+                        s.status = "pending".into();
+                        s.restoring = None;
+                        s.started_at = None;
+                        s.finished_at = None;
+                        s.carried_from = None;
+                        push_log(
+                            &mut s.logs,
+                            &mut s.dropped_logs,
+                            format!("↻ respawned: {reason}"),
+                        );
+                    }
+                    let line = format!("[{step}] ↻ respawned: {reason}");
+                    push_log(&mut r.logs, &mut r.dropped_logs, line);
+                }
+            }
             ProgressUpdate::StepProcessing { workflow, step } => {
                 if let Some(r) = self.recipe_mut(&workflow)
                     && let Some(s) = r.step_mut(&step)

@@ -375,6 +375,8 @@ export interface RunSummary extends Timed {
   dry_run: boolean;
   /** Started with `--force`: the cache was ignored and every step ran. */
   force?: boolean;
+  /** Started with `--respawn`: steps whose cache inputs change are restarted, until it's stopped. */
+  respawn?: boolean;
   /** The run this one carries on from, when it was re-run from a failure. */
   resumed_from?: string | null;
   filter: string[];
@@ -499,6 +501,8 @@ export interface StartRunBody {
   dry_run: boolean;
   /** Ignore the cache and run every step; results are still stored. */
   force?: boolean;
+  /** Watch the steps' cache inputs and restart what changes, until stopped. */
+  respawn?: boolean;
   /** Values for variables the run needs but the daemon's environment lacks. */
   env?: Record<string, string>;
   /**

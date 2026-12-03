@@ -620,6 +620,10 @@ const COMMANDS: CommandGroup[] = [
             "Start now, even when the workspace already has as many runs going as workspace.max_concurrent_runs allows. The run takes no slot. Also works with --gui.",
           ],
           [
+            "--respawn",
+            "Keep the run going and restart what changes: a step whose cache.inputs change is restarted (cut short if it's running), and so is everything after it; a background task is restarted in place. The run stays up, watching, until it's stopped. Also works with --gui. See Restart what changes, under Run it, and watch it run.",
+          ],
+          [
             "-j, --jobs N",
             "How many steps may run at once. Defaults to CIABATTA_JOBS, then the CPU count; -j 1 runs them one at a time.",
           ],
@@ -2981,6 +2985,76 @@ steps:
     ),
   },
   {
+    id: "bazel",
+    group: "Start here",
+    title: "Let Bazel draw the graph",
+    body: (
+      <>
+        <P>
+          A repository that already builds with Bazel has written its
+          dependency graph down once, precisely, in its <C>BUILD</C> files.
+          Writing it again as <C>depends_on</C> entries is asking for the two to
+          drift. Set <C>build_backend</C> in the root{" "}
+          <C>.ciabatta/ciabatta.yaml</C> and ciabatta asks Bazel instead:
+        </P>
+        <Pre>{`# .ciabatta/ciabatta.yaml at the monorepo root
+build_backend: bazel     # ciabatta (the default) | bazel | mixed
+workspace:
+  umbrella: true`}</Pre>
+        <Bullets
+          items={[
+            <>
+              <C>ciabatta</C> — the default, and what every project did before
+              0.12.0: the edges between sub-workspaces are their{" "}
+              <C>depends_on</C> and <C>needs</C>.
+            </>,
+            <>
+              <C>bazel</C> — the edges come from Bazel&apos;s build graph, and
+              only from there. <C>depends_on</C> and <C>needs</C> naming another
+              sub-workspace are ignored; <C>self:</C> needs still order
+              workflows within one sub-workspace, which Bazel has no way to say.
+            </>,
+            <>
+              <C>mixed</C> — both: Bazel&apos;s edges, and the declared ones on
+              top. For a repository only partly on Bazel, or with ordering
+              Bazel can&apos;t see (a deploy that has to follow a migration).
+            </>,
+          ]}
+        />
+        <SubHeading>How the edges are read</SubHeading>
+        <P>
+          ciabatta runs <C>bazel query &apos;//...:*&apos; --output=graph</C>{" "}
+          in the Bazel workspace (the nearest <C>MODULE.bazel</C> or{" "}
+          <C>WORKSPACE</C> at or above the monorepo root). Every target belongs
+          to the sub-workspace whose directory holds its package — the deepest
+          one, so a nested sub-workspace owns its own packages. Sub-workspace{" "}
+          <em>A</em> depends on <em>B</em> when a target of <em>A</em>&apos;s
+          depends on one of <em>B</em>&apos;s, directly or through packages no
+          sub-workspace owns.
+        </P>
+        <P>
+          An edge from Bazel means exactly what a bare <C>depends_on: [B]</C>{" "}
+          means: <em>A</em>&apos;s <C>build</C> runs after <em>B</em>&apos;s{" "}
+          <C>build</C>, when <em>B</em> has one. Nothing else changes — the
+          steps, the graph on the run page, the cache and the run itself are all
+          as they were; only where the arrows between sub-workspaces come from
+          is different. <C>ciabatta list</C>, the Workspace page and the graph
+          editor show the dependencies Bazel found.
+        </P>
+        <P>
+          Bazel&apos;s answer is remembered until a <C>BUILD</C>,{" "}
+          <C>BUILD.bazel</C>, <C>.bzl</C> or <C>MODULE.bazel</C> file changes. A
+          package that doesn&apos;t load fails the graph rather than quietly
+          leaving its edges out, and so does a missing <C>bazel</C>: set{" "}
+          <C>CIABATTA_BAZEL</C> to use <C>bazelisk</C> or a binary off{" "}
+          <C>PATH</C>. A cycle between sub-workspaces — targets in each
+          depending on the other, often through a package that belongs to the
+          root — is reported with the sub-workspaces involved.
+        </P>
+      </>
+    ),
+  },
+  {
     id: "pulling",
     group: "Start here",
     title: "Pulling from Nexus",
@@ -3521,6 +3595,60 @@ cd packages/api && ciabatta build           # same as --only api; --all for ever
             </>,
           ]}
         />
+
+        <SubHeading>Restart what changes: --respawn</SubHeading>
+        <Pre>{`ciabatta build --respawn             # run it, then keep it fresh until Ctrl-C
+ciabatta dev --respawn --gui         # the same, watched here`}</Pre>
+        <P>
+          A step&apos;s <C>cache.inputs</C> already say exactly which files it
+          reads — they are what its cache key is made of. With{" "}
+          <C>--respawn</C>, the run watches those same files, and when one
+          changes it restarts just the part of the graph that reads it:
+        </P>
+        <Bullets
+          items={[
+            <>
+              A step that is <strong>running</strong> is cut short and started
+              again, so it never finishes on sources that are already out of
+              date.
+            </>,
+            <>
+              A step that has <strong>finished</strong> — passed, failed, or
+              served from the cache — goes back to pending, and so does
+              everything downstream of it. They run again in order, exactly as
+              they did the first time; the cache still decides about each one,
+              so an edit that is undone again is a cache hit.
+            </>,
+            <>
+              A <strong>background</strong> task is restarted in place — a dev
+              server picks up the change, and nothing else moves.
+            </>,
+            <>
+              A step that hasn&apos;t <strong>started</strong> needs nothing: it
+              reads the new files when it gets there.
+            </>,
+          ]}
+        />
+        <P>
+          Restarted steps show as <em>↻ respawned</em> in their log, with the
+          file that set them off. Once the graph has settled the run stays up
+          and says it is watching; a failed step doesn&apos;t end it either —
+          fix the file and save, and it runs again. Ctrl-C (or Stop on the run
+          page) ends it: a run stopped while everything stood passed counts as
+          a success.
+        </P>
+        <P>
+          Only steps with <C>cache.inputs</C> are watched — without them
+          there&apos;s nothing to say what a step reads — but every step still
+          reruns when something upstream of it does. Files any step declares as{" "}
+          <C>cache.outputs</C> are never watched, so a build that writes into
+          its own input globs can&apos;t restart itself forever. Changes are
+          picked up within about a second, and a burst of writes (a{" "}
+          <C>git checkout</C>, a formatter) restarts each step once.{" "}
+          <C>--respawn</C> can&apos;t be combined with <C>--dry-run</C>,{" "}
+          <C>--graph</C>, <C>--fetch-only</C>, <C>--offload</C> or{" "}
+          <C>--authoritative</C>.
+        </P>
 
         <SubHeading>History, and how long it&apos;s kept</SubHeading>
         <P>

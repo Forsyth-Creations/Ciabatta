@@ -703,6 +703,7 @@ async fn cmd_workflow(
             resume,
             jobs: args.jobs,
             start_anyway: args.start_anyway,
+            respawn: args.respawn,
             ..Default::default()
         },
     )
@@ -1010,6 +1011,7 @@ async fn cmd_workflow_gui(
             "force": args.force,
             "from_failed": args.from_failed,
             "start_anyway": args.start_anyway,
+            "respawn": args.respawn,
             // Resolved here, flags over `workspace.prefetch`, so the daemon
             // builds the same graph this terminal drew.
             "prefetch": wants_prefetch(args, &load_config(root).unwrap_or_default()),
@@ -2588,6 +2590,17 @@ async fn run_plain(
                     "{}   {} skipped step: {step} ({reason})",
                     tag(&workflow),
                     "⊘".style(color::warn())
+                )
+            }
+            ProgressUpdate::StepReset {
+                workflow,
+                step,
+                reason,
+            } => {
+                println!(
+                    "{}   {} respawned step: {step} ({reason})",
+                    tag(&workflow),
+                    "↻".style(color::active())
                 )
             }
             // Already said by the step's skip line; the report itself is for

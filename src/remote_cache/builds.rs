@@ -185,6 +185,17 @@ impl Ledger {
                 }
                 entry.note = Some(reason.clone());
             }
+            // `--respawn`: what it did before no longer stands.
+            ProgressUpdate::StepReset { step, reason, .. } => {
+                self.started.remove(step);
+                let entry = self.step(step);
+                entry.status = "pending".to_string();
+                entry.duration_ms = None;
+                entry.cache = None;
+                entry.cache_source = None;
+                entry.cache_key = None;
+                entry.note = Some(format!("respawned: {reason}"));
+            }
             ProgressUpdate::StepCache { step, report, .. } => {
                 let entry = self.step(step);
                 entry.cache = Some(report.outcome.clone());

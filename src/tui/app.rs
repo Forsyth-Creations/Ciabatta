@@ -464,6 +464,18 @@ impl App {
                     s.logs.push(format!("📌 {line}"));
                 }
             }
+            ProgressUpdate::StepReset { step, reason, .. } => {
+                self.run
+                    .logs
+                    .push(format!("↻ {step} (respawned: {reason})"));
+                if let Some(s) = self.step_mut(&step) {
+                    s.status = StepStatus::Pending;
+                    s.started = None;
+                    s.took = None;
+                    s.cache_hit = false;
+                    s.logs.push(format!("↻ respawned: {reason}"));
+                }
+            }
             ProgressUpdate::StepSkipped { step, reason, .. } => {
                 self.run.logs.push(format!("⊘ {step} (skipped: {reason})"));
                 if let Some(s) = self.step_mut(&step) {

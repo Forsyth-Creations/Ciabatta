@@ -1651,6 +1651,7 @@ function NodeLabel({
       workspace={step.workspace}
       status={step.status}
       order={order}
+      bazel={step.bazel}
       detail={
         // A step served from the cache is "skipped" to the engine, but that
         // word belongs to steps a condition left out.
@@ -2727,6 +2728,7 @@ function buildFlow(
  * are the ones sharing a `workspace`. Recovery steps and background tasks stay
  * nodes of their own: one is a branch a failure jumps to, the other gates
  * nothing, and folding either into the stack would hide the wire that says so.
+ * Bazel targets stand alone too: no workflow file holds them.
  *
  * Nothing is stacked when the graph is a single workflow file — the stack
  * would be the whole graph, one node with everything behind a menu.
@@ -2743,6 +2745,9 @@ function workflowStacks(
   const files = new Map<string, StepView[]>();
   for (const step of workflow.steps) {
     if (step.recover || step.background) continue;
+    // A Bazel target named as a dependency (its node is named for its label)
+    // belongs to no workflow file; a `bazel:` step written in one does.
+    if (step.bazel && step.name === step.bazel) continue;
     const key = step.workspace ?? "";
     files.set(key, [...(files.get(key) ?? []), step]);
   }
@@ -3316,7 +3321,14 @@ function StackNodeLabel({
         <ArrowDropDownIcon sx={{ fontSize: 16, ml: "auto" }} />
       </Box>
       <Box
-        sx={{ display: "flex", alignItems: "center", flexGrow: 1, minWidth: 0 }}
+        sx={{
+          display: "flex",
+          alignItems: "center",
+          flexGrow: 1,
+          minWidth: 0,
+          // The Bazel mark's corner: under the strip, not on its menu arrow.
+          position: "relative",
+        }}
       >
         <NodeLabel step={top} order={order} inspect={inspect} />
       </Box>

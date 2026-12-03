@@ -27,3 +27,4 @@ export {
   stepNodeStyle,
 } from "./StepNode";
 export { StepGraph, type GraphStep } from "./StepGraph";
+export { BazelIcon } from "./BazelIcon";

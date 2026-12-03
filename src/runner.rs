@@ -104,6 +104,15 @@ pub enum ProgressUpdate {
         step: String,
         reason: String,
     },
+    /// `--respawn`: a step goes back to pending because an input of its own,
+    /// or of something upstream of it, changed. Whatever it showed before —
+    /// running, passed, failed, skipped — no longer stands; it runs again
+    /// when its `needs` are met, like any pending step.
+    StepReset {
+        workflow: String,
+        step: String,
+        reason: String,
+    },
     /// What the cache decided about a step, and why — sent as the decision is
     /// made, and again once a step that ran has been stored. The run view
     /// keeps the latest for each step.
@@ -237,6 +246,10 @@ impl Flight {
             ProgressUpdate::StepSkipped { step, reason, .. } => {
                 self.set(step, None);
                 tracing::debug!("{step}: skipped ({reason})");
+            }
+            ProgressUpdate::StepReset { step, reason, .. } => {
+                self.set(step, None);
+                tracing::debug!("{step}: respawned ({reason})");
             }
             ProgressUpdate::StepCache { step, report, .. } => {
                 tracing::debug!("{step}: cache {}: {}", report.outcome, report.summary);
@@ -477,6 +490,11 @@ pub struct RunCtl {
     /// `--start-anyway`: start now even when the workspace's run slots are
     /// all taken (`workspace.max_concurrent_runs`), without taking one.
     pub start_anyway: bool,
+    /// `--respawn`: watch every step's `cache.inputs` while the run goes, and
+    /// restart the part of the graph whose files change — and keep watching
+    /// once it has settled, until the run is stopped. See
+    /// [`crate::run::respawn`].
+    pub respawn: bool,
 }
 
 impl RunCtl {
@@ -583,6 +601,7 @@ pub async fn run_workflow_ctl(
                                 | ProgressUpdate::StepWarned { .. }
                                 | ProgressUpdate::StepCarried { .. }
                                 | ProgressUpdate::StepSkipped { .. }
+                                | ProgressUpdate::StepReset { .. }
                                 | ProgressUpdate::StepCache { .. }
                         )
                     {

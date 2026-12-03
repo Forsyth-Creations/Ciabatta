@@ -169,6 +169,9 @@ pub struct StepView {
     /// From a workflow's `after:` array: runs once the rest of the run is over,
     /// whichever way it went.
     after: bool,
+    /// The Bazel target this step is, when it is one — the run page marks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bazel: Option<String>,
     /// The earlier run it passed in, when `--from-failed` carried it over rather
     /// than running it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +356,29 @@ impl GuiState {
                         );
                     }
                     let line = format!("[{step}] skipped: {reason}");
+                    push_log(&mut r.logs, &mut r.dropped_logs, line);
+                }
+            }
+            // `--respawn`: back to waiting, with a line saying why.
+            ProgressUpdate::StepReset {
+                workflow,
+                step,
+                reason,
+            } => {
+                if let Some(r) = self.recipe_mut(&workflow) {
+                    if let Some(s) = r.step_mut(&step) {
+                        s.status = "pending".into();
+                        s.restoring = None;
+                        s.started_at = None;
+                        s.finished_at = None;
+                        s.carried_from = None;
+                        push_log(
+                            &mut s.logs,
+                            &mut s.dropped_logs,
+                            format!("↻ respawned: {reason}"),
+                        );
+                    }
+                    let line = format!("[{step}] ↻ respawned: {reason}");
                     push_log(&mut r.logs, &mut r.dropped_logs, line);
                 }
             }
@@ -747,6 +773,7 @@ pub fn initial_state(
                 push: step.is_push(),
                 background: step.background,
                 after: step.after,
+                bazel: step.bazel.clone(),
                 carried_from: None,
                 timeout: step.timeout.clone(),
                 requires: step.requires.clone(),

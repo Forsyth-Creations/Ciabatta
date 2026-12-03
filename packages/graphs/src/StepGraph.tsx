@@ -54,6 +54,8 @@ export interface GraphStep {
   recover?: boolean;
   /** Runs alongside, nothing waits for it: parked in a row underneath. */
   background?: boolean;
+  /** The Bazel target this step is, when it is one. */
+  bazel?: string | null;
   /**
    * The workflow file it belongs to. With `fold` on, the steps of each file
    * are drawn as one stacked node.
@@ -230,6 +232,7 @@ export function StepGraph({
             name={s.label ?? s.name}
             workspace={s.workspace}
             status={s.status}
+            bazel={s.bazel}
             detail={s.detail ?? s.status}
             extra={
               s.note ? <StepLine mono={false}>{s.note}</StepLine> : undefined

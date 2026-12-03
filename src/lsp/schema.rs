@@ -166,6 +166,7 @@ fn step() -> crate::run::RunStep {
         name: one(),
         script: Some(one()),
         run: Some(one()),
+        bazel: Some(one()),
         description: Some(one()),
         owner: Some(one()),
         tags: list(),
@@ -324,6 +325,7 @@ fn config() -> crate::config::CiabattaConfig {
         }),
         ai: Some(ai()),
         cache: Some(cache()),
+        build_backend: Some(crate::workspace::bazel::BuildBackend::Bazel),
     }
 }
 

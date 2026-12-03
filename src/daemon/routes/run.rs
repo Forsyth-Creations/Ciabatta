@@ -125,6 +125,7 @@ impl Run {
             "root": self.root.display().to_string(),
             "dry_run": self.request.dry_run,
             "force": self.request.force,
+            "respawn": self.request.respawn,
             "resumed_from": self.request.resumed_from,
             "filter": self.request.filter,
             "only": self.request.only,
@@ -369,6 +370,10 @@ pub struct CreatePayload {
     /// "run again" waits its turn like any other.
     #[serde(default, skip_serializing)]
     start_anyway: bool,
+    /// `--respawn`: watch the steps' cache inputs and restart what changes,
+    /// until the run is stopped. Kept with the run, so "run again" watches too.
+    #[serde(default, skip_serializing_if = "crate::format::is_false")]
+    respawn: bool,
     /// Custom arguments, as typed after `...` — each becomes an
     /// environment variable of its own name. Kept with the run (unlike `env`), so
     /// "run again" passes them again.
@@ -784,6 +789,7 @@ async fn start(
         cancel: Some(cancel),
         force: payload.force,
         start_anyway: payload.start_anyway,
+        respawn: payload.respawn,
         resume,
         ..Default::default()
     };
@@ -886,6 +892,11 @@ fn trace(run: u64, update: &runner::ProgressUpdate) {
             step,
             reason,
         } => tracing::info!(run, %workflow, %step, %reason, "step skipped"),
+        P::StepReset {
+            workflow,
+            step,
+            reason,
+        } => tracing::info!(run, %workflow, %step, %reason, "step respawned"),
         P::StepLog {
             workflow,
             step,

@@ -1190,6 +1190,17 @@ pub struct WorkflowArgs {
     #[arg(long)]
     pub start_anyway: bool,
 
+    /// Keep the run going and restart what changes: every step that declares
+    /// `cache.inputs` has those files watched, and when one changes that step
+    /// is restarted — cut short if it's running — along with everything
+    /// downstream of it. A background task is restarted in place. Once the
+    /// graph has settled the run stays up, watching, until it's stopped.
+    #[arg(
+        long,
+        conflicts_with_all = ["dry_run", "fetch_only", "offload", "authoritative", "graph"]
+    )]
+    pub respawn: bool,
+
     /// Run on an executor instead of here, through the project's remote
     /// cache. The executor clones the repository at this commit — so it has
     /// to be committed and pushed — runs the workflow, and streams its log

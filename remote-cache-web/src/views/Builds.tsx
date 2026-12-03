@@ -565,6 +565,7 @@ export function graphStep(s: Step): GraphStep {
     needs: s.needs,
     reused,
     recover: s.kind === "recover",
+    bazel: s.bazel,
     detail: [reused ? "from cache" : s.status, duration(s.duration_ms)]
       .filter(Boolean)
       .join(" · "),

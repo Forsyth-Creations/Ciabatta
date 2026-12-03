@@ -15,6 +15,7 @@
 //! * [`graph`] compiles a named workflow into a single dependency graph.
 //! * [`render`] draws that graph, and lists what's available across the repo.
 
+pub mod bazel;
 pub mod dangling;
 pub mod edit;
 pub mod graph;
@@ -441,6 +442,9 @@ impl Member {
     }
 }
 
+/// Each member's dependencies according to Bazel, or why Bazel couldn't say.
+type BazelAnswer = Result<bazel::Bazel, String>;
+
 /// A whole monorepo: its root, its members, and the toolchain hints they share.
 #[derive(Debug, Clone)]
 pub struct Workspace {
@@ -464,6 +468,12 @@ pub struct Workspace {
     /// otherwise re-declares in each package and then lets drift. A member — or
     /// a single step — can still override any of them locally.
     pub env: BTreeMap<String, String>,
+    /// The root config's `build_backend`: whether the edges between
+    /// sub-workspaces come from their declarations, from Bazel, or both.
+    pub build_backend: bazel::BuildBackend,
+    /// What Bazel said, once asked — at most once per loaded workspace, and
+    /// only when the graph is actually compiled. Shared by clones.
+    bazel_deps: std::sync::Arc<std::sync::OnceLock<BazelAnswer>>,
 }
 
 impl Workspace {
@@ -526,10 +536,12 @@ impl Workspace {
         let mut toolchain: BTreeMap<String, ToolSpec> = BTreeMap::new();
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         let mut root_meta = WorkspaceMeta::default();
+        let mut build_backend = bazel::BuildBackend::default();
 
         for member in loaded {
             if member.rel == "." {
                 root_meta = member.meta.clone();
+                build_backend = member.config.build_backend.unwrap_or_default();
             }
             // Root-level toolchain entries land first and are the ones a member
             // may then specialize, so iterate in path order and let later
@@ -553,7 +565,76 @@ impl Workspace {
             root_meta,
             toolchain,
             env,
+            build_backend,
+            bazel_deps: Default::default(),
         }
+    }
+
+    /// Each sub-workspace's dependencies according to Bazel, by member name.
+    ///
+    /// Asked once per loaded workspace (and remembered between loads until a
+    /// `BUILD` file changes — see [`bazel::member_dependencies`]). An error
+    /// is an error every time it's asked, not just the first.
+    pub fn bazel_dependencies(&self) -> Result<&BTreeMap<String, Vec<String>>> {
+        self.bazel().map(|b| &b.member_deps)
+    }
+
+    /// Everything Bazel said about this workspace — its targets, their edges,
+    /// and which sub-workspace owns which.
+    pub fn bazel(&self) -> Result<&bazel::Bazel> {
+        let answer = self.bazel_deps.get_or_init(|| {
+            let members: Vec<(String, PathBuf)> = self
+                .members
+                .iter()
+                .map(|m| (m.name.clone(), m.dir.clone()))
+                .collect();
+            bazel::load(&self.root, &members).map_err(|e| format!("{e:#}"))
+        });
+        answer.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    /// Answer for Bazel without running it.
+    #[cfg(test)]
+    pub(crate) fn assume_bazel_dependencies(&self, deps: BTreeMap<String, Vec<String>>) {
+        let _ = self.bazel_deps.set(Ok(bazel::Bazel {
+            member_deps: deps,
+            ..Default::default()
+        }));
+    }
+
+    /// Answer for Bazel with this `--output=graph` text, as though the Bazel
+    /// workspace were the monorepo root.
+    #[cfg(test)]
+    pub(crate) fn assume_bazel_graph(&self, text: &str) {
+        let owners = self
+            .members
+            .iter()
+            .map(|m| (m.name.clone(), m.rel.clone()))
+            .collect();
+        let _ = self.bazel_deps.set(Ok(bazel::Bazel::from_graph(
+            bazel::parse_graph(text),
+            owners,
+        )));
+    }
+
+    /// What `member` depends on as far as this workspace's `build_backend`
+    /// is concerned, in `depends_on` spelling: what it declares, what Bazel
+    /// says, or both. For showing; the graph compiler reads the two directly.
+    pub fn effective_depends_on(&self, member: &Member) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if self.build_backend.uses_declarations() {
+            out.extend(member.meta.depends_on.iter().cloned());
+        }
+        if self.build_backend.uses_bazel()
+            && let Ok(deps) = self.bazel_dependencies()
+        {
+            for dep in deps.get(&member.name).into_iter().flatten() {
+                if !out.contains(dep) {
+                    out.push(dep.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Look up a member by name.
@@ -715,7 +796,10 @@ fn collect_member_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Resu
         };
         // Hidden directories never hold a member: `.ciabatta` is looked for on
         // the parent, not descended into.
-        if name.starts_with('.') || SKIP_DIRS.contains(&name) {
+        // Nor do Bazel's `bazel-*` convenience links, which point into its
+        // output base: a walk through one is a walk through every external
+        // repository the build has ever fetched.
+        if name.starts_with('.') || name.starts_with("bazel-") || SKIP_DIRS.contains(&name) {
             continue;
         }
         collect_member_dirs(&path, depth + 1, out)?;

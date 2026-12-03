@@ -215,6 +215,19 @@ pub fn catalogue(
             None => String::new(),
         }
     ));
+    if workspace.build_backend != super::bazel::BuildBackend::Ciabatta {
+        out.push_str(&format!(
+            "build backend: {} — sub-workspace dependencies come from {}\n",
+            workspace.build_backend.as_str(),
+            match workspace.build_backend {
+                super::bazel::BuildBackend::Mixed => "Bazel and depends_on / needs",
+                _ => "Bazel's build graph",
+            }
+        ));
+        if let Err(e) = workspace.bazel_dependencies() {
+            out.push_str(&format!("  ⚠ {e:#}\n"));
+        }
+    }
 
     for member in &workspace.members {
         let workflows: Vec<(&String, &super::Workflow)> = member
@@ -239,11 +252,10 @@ pub fn catalogue(
         if !member.meta.tags.is_empty() {
             out.push_str(&format!("  ·  tags: {}", member.meta.tags.join(", ")));
         }
-        if !member.meta.depends_on.is_empty() {
-            out.push_str(&format!(
-                "  ·  depends on: {}",
-                member.meta.depends_on.join(", ")
-            ));
+        // Under `build_backend: bazel` or `mixed`, what Bazel says counts too.
+        let depends_on = workspace.effective_depends_on(member);
+        if !depends_on.is_empty() {
+            out.push_str(&format!("  ·  depends on: {}", depends_on.join(", ")));
         }
         out.push('\n');
 

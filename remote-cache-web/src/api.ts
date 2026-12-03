@@ -206,6 +206,8 @@ export interface Step {
   duration_ms: number | null;
   note: string | null;
   needs: string[];
+  /** The Bazel target it is, when it is one. */
+  bazel?: string | null;
 }
 
 export interface Build extends BuildSummary {

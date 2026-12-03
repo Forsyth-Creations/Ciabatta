@@ -327,6 +327,37 @@ pub async fn execute(
                     }
                 };
 
+                // `--respawn` watches what each step declared it reads, through
+                // the same context the cache resolves `cache.inputs` with.
+                let mut respawn = match ctl.respawn && !dry_run {
+                    false => None,
+                    true => {
+                        let workspace = crate::workspace::Workspace::discover(root).ok();
+                        let context = crate::cache::cli::WorkspaceContext {
+                            workspace: workspace.as_ref(),
+                            root: root.to_path_buf(),
+                            config,
+                        };
+                        let dir = workspace
+                            .as_ref()
+                            .map(|ws| ws.root.clone())
+                            .unwrap_or_else(|| root.to_path_buf());
+                        let watcher =
+                            super::respawn::Respawn::plan(&dir, &resolved.steps, &context);
+                        let line = match watcher.len() {
+                            0 => "respawn: no step declares cache.inputs, so there is nothing \
+                                  to watch — the run ends when its graph does"
+                                .to_string(),
+                            n => format!(
+                                "↻ respawn: watching the cache inputs of {n} step(s); a change \
+                                 restarts that step and everything after it. Stop the run to end it."
+                            ),
+                        };
+                        let _ = tx.send(ProgressUpdate::Log(name.to_string(), line)).await;
+                        Some(watcher).filter(|w| !w.is_empty())
+                    }
+                };
+
                 run_graph(
                     &resolved,
                     name,
@@ -338,6 +369,7 @@ pub async fn execute(
                     tx,
                     cache.as_mut(),
                     isolation.as_mut(),
+                    respawn.as_mut(),
                 )
                 .await?;
 
@@ -401,10 +433,11 @@ async fn run_graph(
     tx: &mpsc::Sender<ProgressUpdate>,
     cache: Option<&mut super::cached::Session>,
     isolation: Option<&mut super::isolate::Isolation>,
+    respawn: Option<&mut super::respawn::Respawn>,
 ) -> Result<()> {
     let (main, after) = split_after(resolved);
     let outcome = run_dag(
-        &main, workflow, config, root, env, dry_run, ctl, tx, cache, isolation,
+        &main, workflow, config, root, env, dry_run, ctl, tx, cache, isolation, respawn,
     )
     .await;
     let cleaned = run_after(
@@ -501,7 +534,7 @@ async fn run_after(
     env.env
         .insert(RUN_OUTCOME_VAR.to_string(), outcome.to_string());
     run_dag(
-        after, workflow, config, root, &env, dry_run, ctl, tx, None, None,
+        after, workflow, config, root, &env, dry_run, ctl, tx, None, None, None,
     )
     .await
     .context("an after action failed")
@@ -550,6 +583,7 @@ async fn run_dag(
     tx: &mpsc::Sender<ProgressUpdate>,
     mut cache: Option<&mut super::cached::Session>,
     mut isolation: Option<&mut super::isolate::Isolation>,
+    mut respawn: Option<&mut super::respawn::Respawn>,
 ) -> Result<()> {
     // Every tool the graph's steps declare has to be on PATH before anything
     // runs. Discovering a missing toolchain three steps in — as a bare "command
@@ -608,6 +642,14 @@ async fn run_dag(
     // rather than inside them, because the cache session is borrowed mutably
     // to decide about the next step while this one is still running.
     let mut pending_tokens: HashMap<&str, Box<super::cached::Pending>> = HashMap::new();
+    // `--respawn`: each running step's own stop switch, and the steps it has
+    // been pulled for — their outcome, whatever it is, is replaced by going
+    // back to pending.
+    let mut kills: HashMap<&str, std::sync::Arc<crate::runner::Cancel>> = HashMap::new();
+    let mut respawning: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    // Said once each time the graph settles, so the log reads "done, now
+    // watching" rather than going quiet.
+    let mut announced_idle = false;
 
     loop {
         // Asked to stop: schedule nothing further. Whatever is running was
@@ -649,6 +691,11 @@ async fn run_dag(
                 if ctl.cancel.as_ref().is_some_and(|c| c.is_stopped()) {
                     stopped = true;
                     break;
+                }
+                // What it reads from here on is what it runs against; only a
+                // change after this point is news to `--respawn`.
+                if let Some(watcher) = respawn.as_deref_mut() {
+                    watcher.rebaseline(&step.name);
                 }
 
                 if carried.contains(step.name.as_str())
@@ -840,9 +887,17 @@ async fn run_dag(
                     super::assume::env_for(step, step_env, &provided)
                 };
                 let provided = &provided;
+                // Under `--respawn`, a switch of the step's own: pulling it
+                // drops the action, and with it the process group it started.
+                let kill = respawn
+                    .as_ref()
+                    .map(|_| std::sync::Arc::new(crate::runner::Cancel::default()));
+                if let Some(kill) = &kill {
+                    kills.insert(step.name.as_str(), kill.clone());
+                }
                 in_flight.push(async move {
                     let started = std::time::Instant::now();
-                    let outcome = run_step_action(
+                    let action = run_step_action(
                         step,
                         workflow,
                         config,
@@ -850,25 +905,178 @@ async fn run_dag(
                         &run_env,
                         dry_run,
                         sandbox.as_ref().map(|s| s.dir.as_path()),
-                        cancel,
+                        // Something has to make the action killable, even for
+                        // a run nobody else can stop.
+                        cancel.or(kill.as_ref()),
                         provided,
                         tx,
-                    )
-                    .await;
+                    );
+                    let outcome = match &kill {
+                        None => action.await,
+                        Some(kill) => tokio::select! {
+                            outcome = action => outcome,
+                            () = kill.stopped() => Err(anyhow::Error::new(Respawned)),
+                        },
+                    };
                     (step, sandbox, started.elapsed(), outcome)
                 });
             }
         }
 
         // ── wait for something to finish ────────────────────────────────────
-        let Some((step, sandbox, took, outcome)) = futures::StreamExt::next(&mut in_flight).await
-        else {
-            // Nothing running and nothing more could start: the graph is
-            // done, or what's left is blocked behind a failure.
-            break;
+        let wake = match respawn.as_deref_mut() {
+            None => match futures::StreamExt::next(&mut in_flight).await {
+                Some(done) => Wake::Done(done),
+                // Nothing running and nothing more could start: the graph is
+                // done, or what's left is blocked behind a failure.
+                None => break,
+            },
+            // `--respawn`: the graph settling isn't the end. Wait for a step
+            // to finish, a watched file to change, or the run to be stopped.
+            Some(watcher) => {
+                if stopped && in_flight.is_empty() {
+                    break;
+                }
+                if in_flight.is_empty() && !announced_idle && !stopped {
+                    announced_idle = true;
+                    let failed: Vec<&str> = resolved
+                        .steps
+                        .iter()
+                        .filter(|s| state.get(s.name.as_str()) == Some(&StepState::Failed))
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    let line = match failed.as_slice() {
+                        [] => {
+                            "↻ settled — watching for changes (stop the run to end it)".to_string()
+                        }
+                        failed => format!(
+                            "↻ {} failed — watching for changes, and it runs again when its \
+                             inputs do",
+                            failed.join(", ")
+                        ),
+                    };
+                    let _ = tx
+                        .send(ProgressUpdate::Log(workflow.to_string(), line))
+                        .await;
+                }
+                let stop = async {
+                    match ctl.cancel.as_ref() {
+                        Some(cancel) => cancel.stopped().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                let quiet = |name: &str| matches!(state.get(name), None | Some(StepState::Pending));
+                tokio::select! {
+                    Some(done) = futures::StreamExt::next(&mut in_flight), if !in_flight.is_empty() => {
+                        Wake::Done(done)
+                    }
+                    changes = watcher.changes(quiet) => Wake::Changed(changes),
+                    () = stop, if !stopped => Wake::Stop,
+                }
+            }
         };
+        let (step, sandbox, took, outcome) = match wake {
+            Wake::Done(done) => done,
+            Wake::Stop => {
+                stopped = true;
+                continue;
+            }
+            Wake::Changed(changes) => {
+                announced_idle = false;
+                for change in changes {
+                    let reason = change.describe();
+                    let origin = change.step.as_str();
+                    // A background task is restarted where it stands: nothing
+                    // waits for it, so nothing behind it needs to move.
+                    if state.get(origin) == Some(&StepState::Started) {
+                        if let Some(at) = background.iter().position(|job| job.step == origin)
+                            && let Some(step) = resolved.steps.iter().find(|s| s.name == origin)
+                        {
+                            let job = background.remove(at);
+                            job.handle.abort();
+                            let _ = tx
+                                .send(ProgressUpdate::StepLog {
+                                    workflow: workflow.to_string(),
+                                    step: origin.to_string(),
+                                    line: format!("↻ {reason} — restarting"),
+                                })
+                                .await;
+                            background
+                                .push(start_background(step, workflow, root, &env.env, tx).await?);
+                        }
+                        continue;
+                    }
+                    let _ = tx
+                        .send(ProgressUpdate::Log(
+                            workflow.to_string(),
+                            format!("↻ {origin}: {reason} — respawning it and what follows it"),
+                        ))
+                        .await;
+                    for name in super::respawn::downstream(&resolved.steps, origin) {
+                        let Some(step) = resolved.steps.iter().find(|s| s.name == name) else {
+                            continue;
+                        };
+                        if step.recover || step.background {
+                            continue;
+                        }
+                        let key = step.name.as_str();
+                        match state.get(key).copied() {
+                            None | Some(StepState::Pending) => {}
+                            // Cut short; it goes back to pending once its
+                            // action has actually stopped.
+                            Some(StepState::Running) => {
+                                if let Some(kill) = kills.get(key) {
+                                    kill.stop();
+                                    respawning.insert(key);
+                                }
+                            }
+                            Some(_) => {
+                                state.insert(key, StepState::Pending);
+                                attempts.remove(key);
+                                tolerated.retain(|f| f.step != key);
+                                let _ = tx
+                                    .send(ProgressUpdate::StepReset {
+                                        workflow: workflow.to_string(),
+                                        step: key.to_string(),
+                                        reason: match key == origin {
+                                            true => reason.clone(),
+                                            false => format!("{origin} respawned ({reason})"),
+                                        },
+                                    })
+                                    .await;
+                            }
+                        }
+                    }
+                }
+                // The failure that was holding the run up is being retried.
+                if fatal.is_some() && !state.values().any(|s| *s == StepState::Failed) {
+                    fatal = None;
+                }
+                continue;
+            }
+        };
+        kills.remove(step.name.as_str());
         let pending = pending_tokens.remove(step.name.as_str());
         let step_env = &env.env;
+
+        // Pulled by `--respawn`: however it ended, it runs again. Nothing it
+        // did is recorded — it ran against inputs that have since moved.
+        if respawning.remove(step.name.as_str()) {
+            drop(sandbox);
+            if let Some(session) = cache.as_deref_mut() {
+                session.mark_unaccounted(&step.name);
+            }
+            state.insert(step.name.as_str(), StepState::Pending);
+            attempts.remove(step.name.as_str());
+            let _ = tx
+                .send(ProgressUpdate::StepReset {
+                    workflow: workflow.to_string(),
+                    step: step.name.clone(),
+                    reason: "its inputs changed while it ran".to_string(),
+                })
+                .await;
+            continue;
+        }
 
         // Whatever happened, the sandbox has to be dealt with before the
         // outcome is: a success owes its outputs to the real tree, and a
@@ -1060,6 +1268,23 @@ async fn run_dag(
     // a bug that isn't there. Whatever the step that was cut short reported is
     // beside the point, so this is checked before the failure summaries.
     if stopped || ctl.cancel.as_ref().is_some_and(|c| c.is_stopped()) {
+        // Under `--respawn`, stopping is the only way a run ends; one stopped
+        // while everything stood passed is a run that did its job.
+        let settled = respawn.is_some()
+            && resolved
+                .steps
+                .iter()
+                .all(|s| s.recover || state.get(s.name.as_str()).is_some_and(|st| st.satisfied()))
+            && tolerated.is_empty();
+        if settled {
+            let _ = tx
+                .send(ProgressUpdate::Log(
+                    workflow.to_string(),
+                    "■ stopped watching — everything had passed".to_string(),
+                ))
+                .await;
+            return Ok(());
+        }
         let _ = tx
             .send(ProgressUpdate::Log(
                 workflow.to_string(),
@@ -1093,6 +1318,28 @@ async fn run_dag(
     }
     Ok(())
 }
+
+/// What woke the scheduler up.
+enum Wake<T> {
+    /// A step's action finished.
+    Done(T),
+    /// `--respawn`: watched inputs changed.
+    Changed(Vec<super::respawn::Change>),
+    /// The run was asked to stop while nothing was running.
+    Stop,
+}
+
+/// Marker error for a step `--respawn` cut short to run it again.
+#[derive(Debug)]
+struct Respawned;
+
+impl std::fmt::Display for Respawned {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "restarted because its inputs changed")
+    }
+}
+
+impl std::error::Error for Respawned {}
 
 /// Marker error for a step killed by its own `timeout`, so the DAG loop can
 /// tell "this hung and we cut it loose" (never fatal to the rest of the graph)
@@ -2073,6 +2320,17 @@ mod tests {
         jobs: Option<usize>,
         resume: Option<crate::run::resume::Resume>,
     ) -> (Result<()>, Vec<ProgressUpdate>) {
+        drive_watching(steps, root, cancel, jobs, resume, None).await
+    }
+
+    async fn drive_watching(
+        steps: Vec<RunStep>,
+        root: &Path,
+        cancel: Option<std::sync::Arc<crate::runner::Cancel>>,
+        jobs: Option<usize>,
+        resume: Option<crate::run::resume::Resume>,
+        mut respawn: Option<crate::run::respawn::Respawn>,
+    ) -> (Result<()>, Vec<ProgressUpdate>) {
         let resolved = ResolvedRun {
             steps,
             ..Default::default()
@@ -2089,6 +2347,7 @@ mod tests {
             cancel,
             jobs,
             start_anyway: false,
+            respawn: respawn.is_some(),
         };
         let env: HashMap<String, String> = std::env::vars().collect();
 
@@ -2115,6 +2374,7 @@ mod tests {
             &tx,
             None,
             None,
+            respawn.as_mut(),
         )
         .await;
         drop(tx);
@@ -2150,6 +2410,86 @@ mod tests {
             run: Some(command.to_string()),
             ..Default::default()
         }
+    }
+
+    /// `--respawn`: a finished step whose cache input changes runs again,
+    /// and so does what depends on it; stopping the settled run is a success.
+    #[tokio::test]
+    async fn respawn_reruns_a_step_whose_inputs_changed_and_what_follows() {
+        let dir = std::env::temp_dir().join(format!("ciabatta-respawn-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("in.txt"), "a").unwrap();
+
+        let mut generate = step("gen", "cat in.txt >> seen.txt; echo >> seen.txt");
+        generate.cache = Some(crate::cache::CacheConfig {
+            enabled: Some(true),
+            inputs: vec!["in.txt".to_string()],
+            ..Default::default()
+        });
+        let mut link = step("link", "true");
+        link.needs = vec!["gen".to_string()];
+        let steps = vec![generate, link];
+
+        let config = CiabattaConfig::default();
+        let context = crate::cache::cli::WorkspaceContext {
+            workspace: None,
+            root: dir.clone(),
+            config: &config,
+        };
+        let watcher = crate::run::respawn::Respawn::plan(&dir, &steps, &context);
+        assert_eq!(watcher.len(), 1);
+
+        let cancel = std::sync::Arc::new(crate::runner::Cancel::default());
+        let driver = {
+            let dir = dir.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                let runs = || {
+                    std::fs::read_to_string(dir.join("seen.txt"))
+                        .map(|s| s.lines().filter(|l| !l.is_empty()).count())
+                        .unwrap_or(0)
+                };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while runs() < 1 && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                std::fs::write(dir.join("in.txt"), "bb").unwrap();
+                while runs() < 2 && std::time::Instant::now() < deadline {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                // Let `link` follow it before stopping.
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                cancel.stop();
+            })
+        };
+
+        let (result, updates) =
+            drive_watching(steps, &dir, Some(cancel), None, None, Some(watcher)).await;
+        driver.await.unwrap();
+        assert!(result.is_ok(), "{result:?}");
+
+        let reset: Vec<&str> = updates
+            .iter()
+            .filter_map(|u| match u {
+                ProgressUpdate::StepReset { step, .. } => Some(step.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reset, ["gen", "link"]);
+        let finished = outcomes(&updates);
+        assert_eq!(
+            finished.iter().filter(|(s, ok)| s == "gen" && *ok).count(),
+            2
+        );
+        assert_eq!(
+            finished.iter().filter(|(s, ok)| s == "link" && *ok).count(),
+            2
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("seen.txt")).unwrap(),
+            "a\nbb\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Two steps that need nothing from each other run at the same time.

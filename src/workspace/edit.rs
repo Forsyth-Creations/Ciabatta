@@ -102,7 +102,9 @@ pub fn declared(workspace: &Workspace, units: &[String]) -> Result<Vec<DeclaredU
                 file,
                 locked,
                 needs: workflow.needs.clone(),
-                depends_on: member.meta.depends_on.clone(),
+                // What orders this unit, so the editor draws the same
+                // graph a run gets — Bazel's edges included, under it.
+                depends_on: workspace.effective_depends_on(member),
                 background: workflow.background.clone(),
                 after: workflow.after.clone(),
                 steps: workflow

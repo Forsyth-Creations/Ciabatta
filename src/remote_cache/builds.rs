@@ -109,6 +109,9 @@ pub struct BuildStep {
     /// Why it was skipped, or what the cache said about it.
     #[serde(default)]
     pub note: Option<String>,
+    /// The Bazel target it is, when it is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bazel: Option<String>,
 }
 
 /// A record without its steps — what the feed lists.
@@ -273,6 +276,7 @@ impl Ledger {
                     .clone()
                     .or_else(|| node.recover.then(|| "recover".to_string()));
                 step.needs = node.needs.clone();
+                step.bazel = node.bazel.clone();
                 step
             })
             .collect()

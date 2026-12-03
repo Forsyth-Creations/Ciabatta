@@ -46,6 +46,8 @@ export interface Restoring {
 
 export interface StepView extends Timed {
   name: string;
+  /** The Bazel target this step is, when it is one: drawn with the Bazel mark. */
+  bazel?: string | null;
   status: StepStatus;
   /** Recovery nodes are the "fix-it" branches a failure can divert into. */
   recover: boolean;

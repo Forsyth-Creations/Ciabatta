@@ -131,6 +131,13 @@ pub struct RunStep {
     /// An inline shell command (`sh -c`), as an alternative to `script`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    /// A Bazel target this step builds (`//api:server`). On its own it is the
+    /// step's action — `bazel build <label>`, through `$CIABATTA_BAZEL` when
+    /// set; alongside a `run` it only says the step is Bazel's, and the `run`
+    /// is what runs. Also set on the nodes the workflow compiler adds for a
+    /// Bazel label named in `needs`. Drawn with the Bazel mark on the graph.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bazel: Option<String>,
 
     // ─── Documentation & ownership ──────────────────────────────────────────
     // Every script in a monorepo should say what it does and who to ask about
@@ -500,6 +507,7 @@ impl RunStep {
             || self.is_assume_role()
             || self.script.is_some()
             || self.run.is_some()
+            || self.bazel.is_some()
             || self.direction().is_some()
             || self.release_direction().is_some()
     }
@@ -599,6 +607,18 @@ impl RunStep {
     /// The shell action this step runs, or `None` when it has none of its own —
     /// which for a transfer step means the engine performs the built-in move.
     /// Returns `(script, run)`, mirroring the pair the executor takes.
+    /// Give a `bazel:` step with no `run` or `script` the command it stands
+    /// for. Done when a graph compiles, so every runner — here, the daemon,
+    /// an executor — sees an ordinary shell step.
+    pub fn fill_bazel_action(&mut self) {
+        if let Some(label) = self.bazel.as_deref()
+            && self.run.is_none()
+            && self.script.is_none()
+        {
+            self.run = Some(crate::workspace::bazel::build_command(label));
+        }
+    }
+
     pub fn action(&self) -> (Option<&str>, Option<String>) {
         (
             self.script.as_deref(),

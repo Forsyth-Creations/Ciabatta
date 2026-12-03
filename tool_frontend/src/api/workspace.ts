@@ -26,6 +26,8 @@ export interface WorkflowStep {
   retries: number;
   /** From the workflow's `background:` array: started first, gates nothing, stopped when the run ends. */
   background: boolean;
+  /** The Bazel target this node is, when it is one. */
+  bazel?: string | null;
   /** From the workflow's `after:` array: runs once the rest of the run is over, whichever way it went. */
   after?: boolean;
   continue_on_error: boolean;

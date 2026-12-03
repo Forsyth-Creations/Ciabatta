@@ -3010,20 +3010,25 @@ workspace:
             </>,
             <>
               <C>bazel</C> — the edges come from Bazel&apos;s build graph, and
-              only from there. <C>depends_on</C> and <C>needs</C> naming another
-              sub-workspace are ignored; <C>self:</C> needs still order
-              workflows within one sub-workspace, which Bazel has no way to say.
+              only from there. A <C>depends_on</C> or <C>needs</C> entry is read
+              as a Bazel target (<C>proto:gen</C> as <C>//proto:gen</C>) and
+              ignored when there&apos;s no such target; <C>self:</C> needs still
+              order workflows within one sub-workspace, which Bazel has no way
+              to say.
             </>,
             <>
-              <C>mixed</C> — both: Bazel&apos;s edges, and the declared ones on
-              top. For a repository only partly on Bazel, or with ordering
-              Bazel can&apos;t see (a deploy that has to follow a migration).
+              <C>mixed</C> — both, resolved together: Bazel&apos;s edges, and
+              the declared ones on top, where a name can be a ciabatta workflow
+              or a Bazel target. For a repository only partly on Bazel, or with
+              ordering Bazel can&apos;t see (a deploy that has to follow a
+              migration).
             </>,
           ]}
         />
         <SubHeading>How the edges are read</SubHeading>
         <P>
-          ciabatta runs <C>bazel query &apos;//...:*&apos; --output=graph</C>{" "}
+          ciabatta runs{" "}
+          <C>bazel query &apos;//...:*&apos; --output=streamed_jsonproto</C>{" "}
           in the Bazel workspace (the nearest <C>MODULE.bazel</C> or{" "}
           <C>WORKSPACE</C> at or above the monorepo root). Every target belongs
           to the sub-workspace whose directory holds its package — the deepest
@@ -3050,6 +3055,76 @@ workspace:
           <C>PATH</C>. A cycle between sub-workspaces — targets in each
           depending on the other, often through a package that belongs to the
           root — is reported with the sub-workspaces involved.
+        </P>
+        <P>
+          Whatever Bazel accepts is read the same way: legacy and symbolic
+          macros (finalizers too), <C>select()</C> — every branch counts, since
+          which one applies depends on flags a query can&apos;t know — aliases,
+          transitions, toolchains, <C>test_suite</C>s, <C>.bazelignore</C>,
+          external <C>bazel_dep</C> modules, and target names with spaces,
+          quotes or <C>+=,~</C> in them.
+        </P>
+        <SubHeading>Depending on a Bazel target</SubHeading>
+        <P>
+          Under <C>bazel</C> or <C>mixed</C>, a <C>needs</C> or{" "}
+          <C>depends_on</C> entry may be a Bazel label. It becomes a node of
+          its own — <C>bazel build</C> of that target, run from the
+          sub-workspace that owns its package — ahead of whatever waits for
+          it. On a workflow&apos;s <C>needs</C> the whole workflow waits; on a
+          step&apos;s, only that step does:
+        </P>
+        <Pre>{`# web/.ciabatta/ciabatta.yaml
+workflows:
+  build:
+    needs: ["//proto:gen"]        # the workflow waits for this target
+    steps:
+      - name: site
+        run: npm run build
+        needs: ["@local_mod", "//third_party/vendored"]   # this step does
+      - name: server
+        bazel: //web:server       # a step that is a Bazel build
+        needs: [site]`}</Pre>
+        <P>
+          Labels are checked against Bazel&apos;s graph, so a typo fails the
+          compile rather than the run; labels in another repository
+          (<C>@repo//…</C>) can&apos;t be checked from here, and are left to
+          Bazel. The Bazel targets a run names are ordered among themselves by
+          Bazel&apos;s own graph. Their nodes leave ciabatta&apos;s cache off —
+          Bazel has its own — and say they write nothing ciabatta tracks, so
+          the steps after them are still keyed on their own inputs.
+        </P>
+        <P>
+          A step with <C>bazel:</C> builds that target (or pattern:{" "}
+          <C>//api/...</C>, <C>//web:all</C>) as its action;{" "}
+          <C>bazel: api:server</C> is read as <C>//api:server</C>. Alongside a{" "}
+          <C>run:</C> it only marks the step as Bazel&apos;s. Every Bazel node
+          carries the Bazel mark in the top right corner on the run page, the
+          Workspace page and the build server&apos;s graph, so it&apos;s
+          clear at a glance which nodes ciabatta runs and which it hands to
+          Bazel.
+        </P>
+        <SubHeading>One name, two meanings: mixed mode</SubHeading>
+        <P>
+          In <C>mixed</C>, an entry that isn&apos;t a label is tried as a
+          ciabatta workflow first (<C>proto</C>, <C>proto:gen</C>) and as a
+          Bazel target second (<C>//proto:proto</C>, <C>//proto:gen</C>); when
+          it&apos;s neither, the error says both what ciabatta and what Bazel
+          made of it. A name that is <em>both</em> means the ciabatta one —
+          and since that&apos;s easy to miss, <C>ciabatta self lint</C>{" "}
+          reports every such overlap in <C>mixed</C> mode:
+        </P>
+        <Pre>{`✗ api/.ciabatta/ciabatta.yaml
+  api:hot
+    'api:hot' names both the 'hot' workflow of sub-workspace 'api' and the
+    Bazel target //api:hot (build_backend is 'mixed'). A dependency on
+    'api:hot' means the ciabatta one; write '//api:hot' for the Bazel target,
+    or rename one of them so the name says which.`}</Pre>
+        <P>
+          A sub-workspace named after its package&apos;s same-named target
+          (<C>web</C> and <C>//web:web</C>) is an overlap too. Write labels in
+          full where you mean Bazel, or rename one side; under{" "}
+          <C>bazel</C> there&apos;s nothing to report, since a ciabatta
+          workflow can&apos;t be named there.
         </P>
       </>
     ),

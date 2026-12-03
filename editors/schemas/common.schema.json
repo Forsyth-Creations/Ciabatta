@@ -27,9 +27,9 @@
 
     "workflowRef": {
       "type": "string",
-      "description": "Another sub-workspace's workflow: \"<member>\" for its workflow of this same name, or \"<member>:<workflow>\" for one specific workflow.",
-      "pattern": "^[^:\\s]+(:[^:\\s]+)?$",
-      "examples": ["proto", "proto:generate"]
+      "description": "Another sub-workspace's workflow: \"<member>\" for its workflow of this same name, or \"<member>:<workflow>\" for one specific workflow. Under `build_backend: bazel` or `mixed`, a Bazel label (\"//proto:gen\", \"@repo//:lib\") depends on that Bazel target.",
+      "pattern": "^([^:\\s]+(:[^:\\s]+)?|(@|//).+)$",
+      "examples": ["proto", "proto:generate", "//proto:gen"]
     },
 
     "cache": {
@@ -333,6 +333,11 @@
           "type": "string",
           "description": "A bash script to run, path relative to the step's working directory. An alternative to `run`."
         },
+        "bazel": {
+          "type": "string",
+          "description": "A Bazel target or pattern this step builds (`//api:server`, `api:server`, `//api/...`). A short form is read from the workspace root. On its own it is the step's action — `bazel build <label>`, through $CIABATTA_BAZEL when set; alongside `run` it only marks the step as Bazel's. Drawn with the Bazel mark on the graph.",
+          "examples": ["//api:server", "//api/...", "@my_module//lib:core"]
+        },
         "description": {
           "type": "string",
           "description": "One line on what this step does, and what it expects to be true first. `ciabatta list` prints it, so nobody has to open the file to find out."
@@ -484,7 +489,7 @@
         },
         "needs": {
           "type": "array",
-          "description": "Names of steps in this same file that must succeed before this one runs. Cross-workspace dependencies belong on the workflow's `needs:`, not here.",
+          "description": "Names of steps in this same file that must succeed before this one runs. Cross-workspace dependencies belong on the workflow's `needs:`, not here. Under `build_backend: bazel` or `mixed`, a Bazel label (\"//proto:gen\") makes this step alone wait for that target.",
           "items": { "type": "string" }
         },
         "on_error": {
@@ -546,6 +551,7 @@
             "anyOf": [
               { "required": ["run"] },
               { "required": ["script"] },
+              { "required": ["bazel"] },
               { "required": ["kind"] }
             ]
           }

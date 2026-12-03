@@ -394,6 +394,7 @@ fn step_json(step: &crate::run::RunStep) -> Value {
         "retries": step.retries,
         "background": step.background,
         "after": step.after,
+        "bazel": step.bazel,
         "continue_on_error": step.continue_on_error,
         "warn_on_error": step.warn_on_error,
         "recover": step.recover,

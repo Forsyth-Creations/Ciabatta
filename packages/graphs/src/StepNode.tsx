@@ -14,6 +14,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Box, Stack } from "@mui/material";
 import type { Theme } from "@mui/material/styles";
 
+import { BazelIcon } from "./BazelIcon";
 import { StatusIcon } from "./StatusIcon";
 
 export const monoFontStack = [
@@ -112,6 +113,7 @@ export function StepNodeBody({
   order = null,
   extra,
   adornment,
+  bazel = null,
 }: {
   name: string;
   workspace?: string | null;
@@ -124,6 +126,8 @@ export function StepNodeBody({
   extra?: ReactNode;
   /** Something at the right edge, such as a "from cache" icon. */
   adornment?: ReactNode;
+  /** The Bazel target this node is, when it is one: marked top right. */
+  bazel?: string | null;
 }) {
   // The id is "<workspace>:<step>" (or "<workspace>:<workflow>:<step>"), and
   // repeating the workspace in both lines just wastes the node's width.
@@ -184,6 +188,13 @@ export function StepNodeBody({
         {extra}
       </Box>
       {adornment}
+      {bazel && (
+        // In the node's corner rather than in the row, so the name keeps its
+        // width. The react-flow node box is what it's positioned against.
+        <Box sx={{ position: "absolute", top: 4, right: 5 }}>
+          <BazelIcon label={bazel} size={13} />
+        </Box>
+      )}
     </Stack>
   );
 }

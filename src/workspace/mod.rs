@@ -443,7 +443,7 @@ impl Member {
 }
 
 /// Each member's dependencies according to Bazel, or why Bazel couldn't say.
-type BazelAnswer = Result<BTreeMap<String, Vec<String>>, String>;
+type BazelAnswer = Result<bazel::Bazel, String>;
 
 /// A whole monorepo: its root, its members, and the toolchain hints they share.
 #[derive(Debug, Clone)]
@@ -576,13 +576,19 @@ impl Workspace {
     /// `BUILD` file changes — see [`bazel::member_dependencies`]). An error
     /// is an error every time it's asked, not just the first.
     pub fn bazel_dependencies(&self) -> Result<&BTreeMap<String, Vec<String>>> {
+        self.bazel().map(|b| &b.member_deps)
+    }
+
+    /// Everything Bazel said about this workspace — its targets, their edges,
+    /// and which sub-workspace owns which.
+    pub fn bazel(&self) -> Result<&bazel::Bazel> {
         let answer = self.bazel_deps.get_or_init(|| {
             let members: Vec<(String, PathBuf)> = self
                 .members
                 .iter()
                 .map(|m| (m.name.clone(), m.dir.clone()))
                 .collect();
-            bazel::member_dependencies(&self.root, &members).map_err(|e| format!("{e:#}"))
+            bazel::load(&self.root, &members).map_err(|e| format!("{e:#}"))
         });
         answer.as_ref().map_err(|e| anyhow::anyhow!("{e}"))
     }
@@ -590,7 +596,25 @@ impl Workspace {
     /// Answer for Bazel without running it.
     #[cfg(test)]
     pub(crate) fn assume_bazel_dependencies(&self, deps: BTreeMap<String, Vec<String>>) {
-        let _ = self.bazel_deps.set(Ok(deps));
+        let _ = self.bazel_deps.set(Ok(bazel::Bazel {
+            member_deps: deps,
+            ..Default::default()
+        }));
+    }
+
+    /// Answer for Bazel with this `--output=graph` text, as though the Bazel
+    /// workspace were the monorepo root.
+    #[cfg(test)]
+    pub(crate) fn assume_bazel_graph(&self, text: &str) {
+        let owners = self
+            .members
+            .iter()
+            .map(|m| (m.name.clone(), m.rel.clone()))
+            .collect();
+        let _ = self.bazel_deps.set(Ok(bazel::Bazel::from_graph(
+            bazel::parse_graph(text),
+            owners,
+        )));
     }
 
     /// What `member` depends on as far as this workspace's `build_backend`

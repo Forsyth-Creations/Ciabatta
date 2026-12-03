@@ -169,6 +169,9 @@ pub struct StepView {
     /// From a workflow's `after:` array: runs once the rest of the run is over,
     /// whichever way it went.
     after: bool,
+    /// The Bazel target this step is, when it is one — the run page marks it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bazel: Option<String>,
     /// The earlier run it passed in, when `--from-failed` carried it over rather
     /// than running it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -770,6 +773,7 @@ pub fn initial_state(
                 push: step.is_push(),
                 background: step.background,
                 after: step.after,
+                bazel: step.bazel.clone(),
                 carried_from: None,
                 timeout: step.timeout.clone(),
                 requires: step.requires.clone(),

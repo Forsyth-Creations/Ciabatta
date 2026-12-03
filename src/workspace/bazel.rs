@@ -83,14 +83,164 @@ pub fn find_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Each sub-workspace's dependencies according to Bazel, by name.
-///
-/// `members` are `(name, absolute directory)`. Members with no Bazel package
-/// of their own — or none with an edge out — are simply absent.
-pub fn member_dependencies(
-    workspace_root: &Path,
-    members: &[(String, PathBuf)],
-) -> Result<BTreeMap<String, Vec<String>>> {
+/// What Bazel said about a workspace: its targets and their edges, which
+/// sub-workspace owns which package, and the edges between sub-workspaces
+/// that follow.
+#[derive(Debug, Clone, Default)]
+pub struct Bazel {
+    pub graph: TargetGraph,
+    /// `(member name, its directory as a package path)`.
+    pub owners: Vec<(String, String)>,
+    /// Each sub-workspace's dependencies, by name. Members with no edge out
+    /// are absent.
+    pub member_deps: BTreeMap<String, Vec<String>>,
+}
+
+impl Bazel {
+    /// Read a graph as given, rather than from Bazel.
+    pub fn from_graph(graph: TargetGraph, owners: Vec<(String, String)>) -> Self {
+        let member_deps = edges_between_members(&graph, &owners);
+        Bazel {
+            graph,
+            owners,
+            member_deps,
+        }
+    }
+
+    /// Whether a main-repository target by this (canonical) label exists.
+    /// External labels can't be checked from here and always pass.
+    pub fn has(&self, label: &str) -> bool {
+        !label.starts_with("//") || self.graph.nodes.contains(label)
+    }
+
+    /// The sub-workspace a target's package belongs to.
+    pub fn owner(&self, label: &str) -> Option<&str> {
+        package_of(label).and_then(|pkg| owner_of(pkg, &self.owners))
+    }
+
+    /// Whether `from` depends on `to`, directly or not.
+    pub fn reaches(&self, from: &str, to: &str) -> bool {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut queue = vec![from];
+        while let Some(at) = queue.pop() {
+            for next in self.graph.edges.get(at).into_iter().flatten() {
+                if next == to {
+                    return true;
+                }
+                if seen.insert(next) {
+                    queue.push(next);
+                }
+            }
+        }
+        false
+    }
+
+    /// For each of `labels`, the others it must wait for: the ones it reaches
+    /// in Bazel's graph, less those it only reaches through another of them.
+    pub fn order(&self, labels: &[String]) -> BTreeMap<String, Vec<String>> {
+        let reach: BTreeMap<&str, Vec<&str>> = labels
+            .iter()
+            .map(|from| {
+                let to = labels
+                    .iter()
+                    .filter(|to| *to != from && self.reaches(from, to))
+                    .map(String::as_str)
+                    .collect();
+                (from.as_str(), to)
+            })
+            .collect();
+        reach
+            .iter()
+            .map(|(from, direct)| {
+                let kept = direct
+                    .iter()
+                    .filter(|to| {
+                        !direct
+                            .iter()
+                            .any(|mid| mid != *to && reach[mid].contains(to))
+                    })
+                    .map(|s| s.to_string())
+                    .collect();
+                (from.to_string(), kept)
+            })
+            .collect()
+    }
+}
+
+/// Whether a dependency entry is written as a Bazel label: `//pkg:name`,
+/// `@repo//pkg:name`, `@@//…`.
+pub fn is_label(spec: &str) -> bool {
+    let spec = spec.trim();
+    spec.starts_with("//") || spec.starts_with('@')
+}
+
+/// A label in the one spelling the graph uses: the main repository as `//`
+/// (not `@//` or `@@//`), and a package's same-named target spelled out
+/// (`//api` → `//api:api`, `@m` → `@m//:m`).
+pub fn canonical(label: &str) -> String {
+    let label = label.trim();
+    let label = label
+        .strip_prefix("@@//")
+        .or_else(|| label.strip_prefix("@//"))
+        .map(|rest| format!("//{rest}"))
+        .unwrap_or_else(|| label.to_string());
+    if label.contains(':') {
+        return label;
+    }
+    match label.split_once("//") {
+        // `@repo` alone: the repository's same-named root target.
+        None => {
+            let repo = label.trim_start_matches('@');
+            format!("{label}//:{repo}")
+        }
+        Some((repo, pkg)) => {
+            let last = pkg.rsplit('/').next().unwrap_or(pkg);
+            format!("{repo}//{pkg}:{last}")
+        }
+    }
+}
+
+/// How a ciabatta-style entry reads as a Bazel label, for a repository that
+/// takes both: `proto:gen` → `//proto:gen`, `proto` → `//proto:proto`.
+pub fn short_form(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.is_empty() || is_label(spec) || spec.starts_with("self:") {
+        return None;
+    }
+    Some(canonical(&format!("//{spec}")))
+}
+
+/// What a step's `bazel:` field builds, made absolute: a label as
+/// [`canonical`], a short form (`api:hot`) against the workspace root, and a
+/// target pattern (`//api/...`, `//web:all`) left as written.
+pub fn step_target(spec: &str) -> String {
+    let spec = spec.trim();
+    let absolute = if is_label(spec) {
+        spec.to_string()
+    } else {
+        format!("//{}", spec.trim_start_matches('/'))
+    };
+    let pattern = absolute.ends_with("...")
+        || absolute.contains("/...:")
+        || [":all", ":*", ":all-targets"]
+            .iter()
+            .any(|t| absolute.ends_with(t));
+    if pattern {
+        absolute
+    } else {
+        canonical(&absolute)
+    }
+}
+
+/// The shell command a Bazel node runs.
+pub fn build_command(label: &str) -> String {
+    let quoted = format!("'{}'", label.replace('\'', "'\\''"));
+    format!("\"${{{BAZEL_BIN_ENV}:-bazel}}\" build -- {quoted}")
+}
+
+/// Ask Bazel about the workspace at `workspace_root`. `members` are
+/// `(name, absolute directory)`.
+pub fn load(workspace_root: &Path, members: &[(String, PathBuf)]) -> Result<Bazel> {
     let Some(bazel_root) = find_root(workspace_root) else {
         bail!(
             "build_backend is set to use Bazel, but there's no MODULE.bazel (or WORKSPACE) at \
@@ -109,7 +259,7 @@ pub fn member_dependencies(
             Some((name.clone(), rel.to_string_lossy().replace('\\', "/")))
         })
         .collect();
-    Ok(edges_between_members(&graph, &owners))
+    Ok(Bazel::from_graph(graph, owners))
 }
 
 /// The targets and edges of a Bazel graph, as labels.
@@ -120,14 +270,60 @@ pub struct TargetGraph {
     pub edges: BTreeMap<String, Vec<String>>,
 }
 
-/// Parse `bazel query --output=graph --nograph:factored`.
+/// Parse `bazel query --output=streamed_jsonproto`: one JSON object per
+/// target. A rule depends on its `ruleInput`s — every branch of a `select()`,
+/// implicit and private attributes included — and a generated file on the
+/// rule that makes it.
 ///
-/// Each line is either a node, `"//pkg:name"`, or an edge,
-/// `"//a:x" -> "//b:y"`. Anything else — the `digraph` header, attributes,
-/// braces — is ignored.
+/// Not `--output=graph`: target names may contain `"`, which that format
+/// doesn't escape, so a name like `q"uote` can't be read back from it.
+pub fn parse_streamed(text: &str) -> Result<TargetGraph> {
+    let mut graph = TargetGraph::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let target: serde_json::Value = serde_json::from_str(line)
+            .with_context(|| format!("unreadable line from bazel query: {line}"))?;
+        let (name, inputs): (Option<&str>, Vec<&str>) =
+            match target["type"].as_str().unwrap_or_default() {
+                "RULE" => (
+                    target["rule"]["name"].as_str(),
+                    target["rule"]["ruleInput"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.as_str())
+                        .collect(),
+                ),
+                "GENERATED_FILE" => (
+                    target["generatedFile"]["name"].as_str(),
+                    target["generatedFile"]["generatingRule"]
+                        .as_str()
+                        .into_iter()
+                        .collect(),
+                ),
+                "SOURCE_FILE" => (target["sourceFile"]["name"].as_str(), Vec::new()),
+                // Package groups and environment groups aren't buildable.
+                _ => (None, Vec::new()),
+            };
+        let Some(name) = name else { continue };
+        let name = normalize(name);
+        graph.nodes.insert(name.clone());
+        for input in inputs {
+            let input = normalize(input);
+            graph.nodes.insert(input.clone());
+            graph.edges.entry(name.clone()).or_default().push(input);
+        }
+    }
+    Ok(graph)
+}
+
+/// Parse `bazel query --output=graph --nograph:factored` — the readable
+/// format, for writing a graph down by hand in a test. Each line is a node,
+/// `"//pkg:name"`, or an edge, `"//a:x" -> "//b:y"`; a `select()` branch's
+/// `[label=…]` line and the header are skipped.
+#[cfg(test)]
 pub fn parse_graph(text: &str) -> TargetGraph {
     let mut graph = TargetGraph::default();
-    for line in text.lines() {
+    for line in text.lines().filter(|l| l.trim_start().starts_with('"')) {
         let quoted: Vec<&str> = line.split('"').skip(1).step_by(2).collect();
         match quoted.as_slice() {
             [node] => {
@@ -145,9 +341,14 @@ pub fn parse_graph(text: &str) -> TargetGraph {
     graph
 }
 
-/// `@@//a:b` and `@//a:b` are the main repository's `//a:b`.
+/// `@@//a:b` and `@//a:b` are the main repository's `//a:b`; an external
+/// label keeps its repository.
 fn normalize(label: &str) -> String {
-    label.trim_start_matches('@').to_string()
+    label
+        .strip_prefix("@@//")
+        .or_else(|| label.strip_prefix("@//"))
+        .map(|rest| format!("//{rest}"))
+        .unwrap_or_else(|| label.to_string())
 }
 
 /// The package of a main-repository label: `//a/b:c` → `a/b`, `//:c` → ``.
@@ -240,7 +441,7 @@ fn query_cached(bazel_root: &Path) -> Result<TargetGraph> {
     {
         return Ok(graph.clone());
     }
-    let graph = parse_graph(&query(bazel_root)?);
+    let graph = parse_streamed(&query(bazel_root)?)?;
     memo()
         .lock()
         .expect("bazel memo")
@@ -259,8 +460,9 @@ fn query(bazel_root: &Path) -> Result<String> {
         .args([
             "query",
             "//...:*",
-            "--output=graph",
-            "--nograph:factored",
+            "--output=streamed_jsonproto",
+            // Names and edges only: a rule's attributes are most of the bytes.
+            "--proto:output_rule_attrs=",
             "--noshow_progress",
         ])
         .stdin(std::process::Stdio::null())
@@ -348,7 +550,46 @@ mod tests {
   "//common:common" -> "//common:util.txt"
   "//proto:gen" -> "//proto:api.proto"
   "//:top" -> "//api:api"
+  "//api:sel" -> "//common:common"
+  [label="//conditions:default"];
 }"#;
+
+    #[test]
+    fn a_step_target_is_made_absolute_but_a_pattern_is_kept() {
+        assert_eq!(step_target("api:hot"), "//api:hot");
+        assert_eq!(step_target("api"), "//api:api");
+        assert_eq!(step_target("//api"), "//api:api");
+        assert_eq!(step_target("@@//api:x"), "//api:x");
+        assert_eq!(step_target("//api/..."), "//api/...");
+        assert_eq!(step_target("//..."), "//...");
+        assert_eq!(step_target("//web:all"), "//web:all");
+        assert_eq!(step_target("//api/...:*"), "//api/...:*");
+        assert_eq!(step_target("@local_mod"), "@local_mod//:local_mod");
+    }
+
+    #[test]
+    fn streamed_output_keeps_odd_names_and_every_kind_of_edge() {
+        let text = concat!(
+            r#"{"type":"SOURCE_FILE","sourceFile":{"name":"//common:util.txt"}}"#,
+            "\n",
+            r#"{"type":"RULE","rule":{"name":"//common:q\"uote","ruleInput":["//common:util.txt"]}}"#,
+            "\n",
+            r#"{"type":"RULE","rule":{"name":"@@//api:x","ruleInput":["@//common:q\"uote","@bazel_tools//tools:t"]}}"#,
+            "\n",
+            r#"{"type":"GENERATED_FILE","generatedFile":{"name":"//api:x.out","generatingRule":"//api:x"}}"#,
+            "\n",
+            r#"{"type":"PACKAGE_GROUP","packageGroup":{"name":"//tools:friends"}}"#,
+            "\n",
+        );
+        let graph = parse_streamed(text).unwrap();
+        assert_eq!(
+            graph.edges["//api:x"],
+            ["//common:q\"uote", "@bazel_tools//tools:t"]
+        );
+        assert_eq!(graph.edges["//api:x.out"], ["//api:x"]);
+        assert!(!graph.nodes.contains("//tools:friends"));
+        assert!(parse_streamed("not json").is_err());
+    }
 
     fn owners(list: &[(&str, &str)]) -> Vec<(String, String)> {
         list.iter()

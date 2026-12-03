@@ -75,6 +75,7 @@ import {
 import { useCachePlan } from "../api/cache";
 import type { PlannedStep } from "../api/types";
 import { monoFontStack } from "../theme";
+import { BazelIcon } from "@ciabatta/graphs";
 
 export function WorkspacePage() {
   return (
@@ -922,6 +923,7 @@ function GraphNodeCard({
         <Typography variant="caption" color="text.secondary">
           {node.owner ?? "unowned"}
         </Typography>
+        {node.bazel && <BazelIcon label={node.bazel} size={16} />}
       </Stack>
 
       {node.description && (

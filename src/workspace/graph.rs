@@ -656,6 +656,8 @@ pub fn build_many(
     // Resolve the transitive closure, recording each unit's direct dependencies
     // as we go so the edge wiring below doesn't have to re-derive them.
     let mut deps: BTreeMap<UnitId, Vec<UnitId>> = BTreeMap::new();
+    // The Bazel targets each unit waits for; each becomes a node of its own.
+    let mut targets: BTreeMap<UnitId, Vec<String>> = BTreeMap::new();
     let mut queue: Vec<UnitId> = seeds.clone();
     while let Some(unit) = queue.pop() {
         if deps.contains_key(&unit) {
@@ -664,7 +666,11 @@ pub fn build_many(
         let direct = if selection.solo {
             Vec::new()
         } else {
-            unit_dependencies(workspace, &unit)?
+            let (units, labels) = unit_edges(workspace, &unit)?;
+            if !labels.is_empty() {
+                targets.insert(unit.clone(), labels);
+            }
+            units
         };
         for dep in &direct {
             if !deps.contains_key(dep) {
@@ -759,6 +765,7 @@ pub fn build_many(
         &background,
         &after,
         &deps,
+        &targets,
         &selection.provided,
         selection.skip_env_check,
     )?;
@@ -846,56 +853,146 @@ fn resolve<'a>(workspace: &'a Workspace, unit: &UnitId) -> Result<(&'a Member, &
     Ok((member, workflow))
 }
 
-/// The units a given unit depends on: its `[workspace] depends_on` (which
-/// applies to every workflow the member defines) plus the workflow's own
-/// `needs` — or, under `build_backend: bazel`, what Bazel's build graph says
-/// in their place, and under `mixed` both. See [`super::bazel`].
+/// One thing a unit waits for: another (sub-workspace, workflow) unit, or a
+/// Bazel target.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dep {
+    Unit(UnitId),
+    /// A canonical Bazel label (see [`super::bazel::canonical`]).
+    Bazel(String),
+}
+
+/// The units a given unit depends on — see [`unit_edges`], whose first half
+/// this is.
 pub(crate) fn unit_dependencies(workspace: &Workspace, unit: &UnitId) -> Result<Vec<UnitId>> {
+    unit_edges(workspace, unit).map(|(units, _)| units)
+}
+
+/// Everything a unit waits for: other units, and Bazel targets.
+///
+/// Under `build_backend: ciabatta`, its `[workspace] depends_on` (which
+/// applies to every workflow the member defines) and the workflow's own
+/// `needs`. Under `bazel`, Bazel's edges between sub-workspaces in their
+/// place, plus `self:` needs and any entry that names a Bazel target. Under
+/// `mixed`, all of it, resolved together: an entry names a ciabatta workflow
+/// when there is one by that name, and a Bazel target otherwise. See
+/// [`super::bazel`].
+pub(crate) fn unit_edges(
+    workspace: &Workspace,
+    unit: &UnitId,
+) -> Result<(Vec<UnitId>, Vec<String>)> {
     let (member, workflow) = resolve(workspace, unit)?;
-    let mut out: Vec<UnitId> = Vec::new();
+    let mut units: Vec<UnitId> = Vec::new();
+    let mut targets: Vec<String> = Vec::new();
     let backend = workspace.build_backend;
+    let mut take = |dep: Option<Dep>| match dep {
+        Some(Dep::Unit(dep)) => push_unique(&mut units, dep),
+        Some(Dep::Bazel(label)) if !targets.contains(&label) => targets.push(label),
+        _ => {}
+    };
 
     // Sub-workspace-level dependencies are the "we always need these first"
     // declaration; a member that doesn't happen to define this workflow simply
     // has nothing to contribute to it.
-    if backend.uses_declarations() {
-        for spec in &member.meta.depends_on {
-            if let Some(dep) = parse_dependency(workspace, unit, spec, false)? {
-                push_unique(&mut out, dep);
-            }
-        }
+    for spec in &member.meta.depends_on {
+        take(dependency_of(workspace, unit, spec, false)?);
     }
     // Workflow-level `needs` name a specific thing to run, so a missing target
-    // is a mistake worth reporting rather than a silent no-op. Under Bazel
-    // alone only `self:` ones still count: ordering workflows within one
-    // sub-workspace is something Bazel has no way to say.
+    // is a mistake worth reporting rather than a silent no-op.
     for spec in &workflow.needs {
-        if !backend.uses_declarations() && !spec.trim().starts_with("self:") {
-            continue;
-        }
-        if let Some(dep) = parse_dependency(workspace, unit, spec, true)? {
-            push_unique(&mut out, dep);
-        }
+        take(dependency_of(workspace, unit, spec, true)?);
     }
     // Bazel's edges mean what a bare `depends_on` entry means: that member's
     // workflow of the same name, when it has one.
     if backend.uses_bazel() {
         let deps = workspace.bazel_dependencies()?;
         for name in deps.get(&member.name).into_iter().flatten() {
-            if let Some(dep) = parse_dependency(workspace, unit, name, false)? {
-                push_unique(&mut out, dep);
-            }
+            take(parse_dependency(workspace, unit, name, false)?.map(Dep::Unit));
         }
     }
 
-    if out.iter().any(|d| d == unit) {
+    if units.iter().any(|d| d == unit) {
         bail!(
             "Sub-workspace '{}' declares a dependency on its own '{}' workflow.",
             unit.member,
             unit.workflow
         );
     }
-    Ok(out)
+    Ok((units, targets))
+}
+
+/// Resolve one `depends_on` / `needs` entry under the workspace's
+/// `build_backend`.
+///
+/// * A Bazel label (`//pkg:t`, `@repo//pkg:t`) is a Bazel target, under
+///   `bazel` or `mixed`. Under `ciabatta` it's an error that says how to turn
+///   Bazel on.
+/// * `self:<workflow>` is always ciabatta's.
+/// * Anything else, under `ciabatta`, is a sub-workspace as it always was.
+///   Under `bazel` it's read as Bazel's short spelling (`proto:gen` is
+///   `//proto:gen`) and dropped when there is no such target — Bazel draws
+///   the edges between sub-workspaces itself. Under `mixed` a ciabatta
+///   workflow by that name wins, and a Bazel target is the fallback; `ciabatta
+///   self lint` reports a name that could be both.
+pub(crate) fn dependency_of(
+    workspace: &Workspace,
+    from: &UnitId,
+    spec: &str,
+    strict: bool,
+) -> Result<Option<Dep>> {
+    use super::bazel::{self, BuildBackend};
+    let spec = spec.trim();
+    let backend = workspace.build_backend;
+
+    if bazel::is_label(spec) {
+        if !backend.uses_bazel() {
+            bail!(
+                "Sub-workspace '{}' depends on '{spec}', which is a Bazel label, but \
+                 build_backend is 'ciabatta'.\n\
+                 Set `build_backend: mixed` (or `bazel`) in the root .ciabatta/ciabatta.yaml \
+                 to depend on Bazel targets.",
+                from.member
+            );
+        }
+        let label = bazel::canonical(spec);
+        if !workspace.bazel()?.has(&label) {
+            bail!(
+                "Sub-workspace '{}' depends on '{spec}', but Bazel has no target {label}.",
+                from.member
+            );
+        }
+        return Ok(Some(Dep::Bazel(label)));
+    }
+    if spec.starts_with("self:") {
+        return Ok(parse_dependency(workspace, from, spec, strict)?.map(Dep::Unit));
+    }
+
+    let as_bazel = || -> Result<Option<String>> {
+        let Some(label) = bazel::short_form(spec) else {
+            return Ok(None);
+        };
+        Ok(workspace.bazel()?.has(&label).then_some(label))
+    };
+    match backend {
+        BuildBackend::Ciabatta => {
+            Ok(parse_dependency(workspace, from, spec, strict)?.map(Dep::Unit))
+        }
+        BuildBackend::Bazel => Ok(as_bazel()?.map(Dep::Bazel)),
+        BuildBackend::Mixed => match parse_dependency(workspace, from, spec, strict) {
+            Ok(Some(unit)) => Ok(Some(Dep::Unit(unit))),
+            // A bare sub-workspace with no workflow of this name: not
+            // involved, as ever — unless it's no sub-workspace at all.
+            Ok(None) => Ok(None),
+            Err(ciabatta) => match as_bazel()? {
+                Some(label) => Ok(Some(Dep::Bazel(label))),
+                None => Err(ciabatta.context(format!(
+                    "build_backend is 'mixed', and '{spec}' isn't a Bazel target either ({} \
+                     doesn't exist)",
+                    bazel::short_form(spec).unwrap_or_default()
+                ))),
+            },
+        },
+    }
 }
 
 /// Parse one dependency spec.
@@ -1058,6 +1155,7 @@ fn compile(
     background: &[UnitId],
     after: &[UnitId],
     deps: &BTreeMap<UnitId, Vec<UnitId>>,
+    targets: &BTreeMap<UnitId, Vec<String>>,
     provided: &[String],
     skip_env_check: bool,
 ) -> Result<WorkflowGraph> {
@@ -1084,6 +1182,39 @@ fn compile(
     // The exit steps of each unit — what a dependent unit has to wait for.
     let mut exits: HashMap<&UnitId, Vec<String>> = HashMap::new();
 
+    // Bazel targets named as dependencies: a node each, ordered among
+    // themselves by Bazel's own graph, ahead of the units that wait for them.
+    // Those a step names in its own `needs` join them, waited on by that step alone.
+    let mut step_labels: Vec<String> = Vec::new();
+    for unit in order.iter().chain(background).chain(after) {
+        let (member, workflow) = resolve(workspace, unit)?;
+        for step in &workflow.steps {
+            for dep in step.needs.iter().filter(|d| super::bazel::is_label(d)) {
+                step_labels.push(step_label(workspace, member, unit, &step.name, dep)?);
+            }
+        }
+    }
+    let labels: Vec<String> = targets
+        .values()
+        .flatten()
+        .cloned()
+        .chain(step_labels)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if !labels.is_empty() {
+        let bazel = workspace.bazel()?;
+        let order = bazel.order(&labels);
+        for label in &labels {
+            graph.steps.push(bazel_node(
+                workspace,
+                label,
+                bazel.owner(label),
+                order.get(label).cloned().unwrap_or_default(),
+            ));
+        }
+    }
+
     for unit in order {
         let (member, workflow) = resolve(workspace, unit)?;
 
@@ -1096,8 +1227,9 @@ fn compile(
             );
         }
 
-        // What this unit waits on: every dependency unit's exit steps.
-        let incoming: Vec<String> = deps
+        // What this unit waits on: every dependency unit's exit steps, and
+        // the Bazel targets it names.
+        let mut incoming: Vec<String> = deps
             .get(unit)
             .map(|list| {
                 list.iter()
@@ -1107,6 +1239,7 @@ fn compile(
                     .collect()
             })
             .unwrap_or_default();
+        incoming.extend(targets.get(unit).into_iter().flatten().cloned());
 
         // Steps nothing else in this unit depends on are its exits; steps that
         // depend on nothing are its entries, and inherit the incoming edges.
@@ -1114,6 +1247,7 @@ fn compile(
             .steps
             .iter()
             .flat_map(|s| s.needs.iter().map(|n| n.as_str()))
+            .filter(|n| !super::bazel::is_label(n))
             .collect();
 
         let mut unit_exits: Vec<String> = Vec::new();
@@ -1124,13 +1258,22 @@ fn compile(
             compiled.wave_group = workflow.wave_grouping.clone();
             compiled.workspace = Some(member.name.clone());
             compiled.cwd = Some(member.rel.clone());
+            if let Some(label) = compiled.bazel.as_deref() {
+                compiled.bazel = Some(super::bazel::step_target(label));
+            }
+            compiled.fill_bazel_action();
             inherit_from_outside_the_graph(workspace, member, step, &mut compiled);
 
             // Rewrite in-workflow edges to the new ids, and check them here so
             // the error names the workflow the typo is actually in.
-            compiled.needs = step
+            // Bazel labels are edges to the target's node, set aside so the
+            // step still counts as an entry when they're all it needs.
+            let (labelled, in_workflow): (Vec<&String>, Vec<&String>) = step
                 .needs
                 .iter()
+                .partition(|dep| super::bazel::is_label(dep));
+            compiled.needs = in_workflow
+                .into_iter()
                 .map(|dep| {
                     if !workflow.steps.iter().any(|s| &s.name == dep) {
                         bail!(
@@ -1170,6 +1313,11 @@ fn compile(
             // DAG, so they take no incoming edges.
             if compiled.needs.is_empty() && !compiled.recover {
                 compiled.needs = incoming.clone();
+            }
+            for label in labelled.into_iter().map(|l| super::bazel::canonical(l)) {
+                if !compiled.needs.contains(&label) {
+                    compiled.needs.push(label);
+                }
             }
 
             // Requirements and environment cascade: sub-workspace → workflow →
@@ -1409,6 +1557,68 @@ fn compile(
     Ok(graph)
 }
 
+/// A Bazel label written in a step's own `needs`, checked and made canonical.
+fn step_label(
+    workspace: &Workspace,
+    member: &super::Member,
+    unit: &UnitId,
+    step: &str,
+    dep: &str,
+) -> Result<String> {
+    let label = super::bazel::canonical(dep);
+    if !workspace.build_backend.uses_bazel() {
+        bail!(
+            "Step '{step}' of workflow '{}' in sub-workspace '{}' needs the Bazel target '{dep}', \
+             but the build backend is 'ciabatta'. Set `build_backend: mixed` (or `bazel`) in the \
+             root .ciabatta/ciabatta.yaml to depend on Bazel targets.",
+            unit.workflow,
+            member.name
+        );
+    }
+    if !workspace.bazel()?.has(&label) {
+        bail!(
+            "Step '{step}' of workflow '{}' in sub-workspace '{}' needs '{dep}', but Bazel has no \
+             target {label}.",
+            unit.workflow,
+            member.name
+        );
+    }
+    Ok(label)
+}
+
+/// The node a Bazel target named as a dependency becomes.
+///
+/// It builds the target and nothing else, from the directory of the
+/// sub-workspace that owns it (Bazel takes an absolute label from anywhere in
+/// its workspace). Bazel has its own cache, so ciabatta's is off for it — and
+/// it says it writes nothing ciabatta tracks, so the steps behind it are
+/// still keyed on their own inputs rather than rerun every time.
+fn bazel_node(
+    workspace: &Workspace,
+    label: &str,
+    owner: Option<&str>,
+    needs: Vec<String>,
+) -> RunStep {
+    let member = owner.and_then(|name| workspace.member(name));
+    let mut step = RunStep {
+        name: label.to_string(),
+        bazel: Some(label.to_string()),
+        description: Some(format!("bazel build {label}")),
+        needs,
+        workspace: member.map(|m| m.name.clone()),
+        cwd: member.map(|m| m.rel.clone()),
+        owner: member.and_then(|m| m.meta.owner.clone()),
+        cache: Some(crate::cache::CacheConfig {
+            enabled: Some(false),
+            no_outputs: Some(true),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    step.fill_bazel_action();
+    step
+}
+
 /// The workspaces a member's environment resolves through, outermost first.
 ///
 /// The monorepo root, then every sub-workspace between it and this member, then
@@ -1580,6 +1790,181 @@ mod tests {
         let mut web = needs_of(&lint, "web:check");
         web.sort();
         assert_eq!(web, ["api:check", "proto:check"]);
+    }
+
+    /// A small Bazel graph to resolve labels against: `//api:server` uses
+    /// `//proto:gen`, which uses a source file.
+    const BAZEL_GRAPH: &str = r#"digraph g {
+  "//api:server" -> "//proto:gen"
+  "//proto:gen" -> "//proto:api.proto"
+  "//proto:build" -> "//proto:api.proto"
+  "//tools:lint"
+}"#;
+
+    fn labelled(name: &str, backend: &str, web_needs: &str) -> Workspace {
+        let root = scratch(name);
+        member(
+            &root,
+            ".",
+            &format!("build_backend = \"{backend}\"\n[workspace]\numbrella = true\n"),
+        );
+        for rel in ["api", "proto"] {
+            let dir = member(&root, rel, &format!("[workspace]\nname = \"{rel}\"\n"));
+            workflow(
+                &dir,
+                "build",
+                "[[steps]]\nname = \"compile\"\nrun = \"true\"\n",
+            );
+        }
+        let web = member(&root, "web", "[workspace]\nname = \"web\"\n");
+        workflow(
+            &web,
+            "build",
+            &format!(
+                "needs = {web_needs}\n[[steps]]\nname = \"compile\"\nrun = \"true\"\n\
+                 [[steps]]\nname = \"image\"\nbazel = \"//tools:lint\"\nneeds = [\"compile\"]\n"
+            ),
+        );
+        let ws = Workspace::load(&root).unwrap();
+        ws.assume_bazel_graph(BAZEL_GRAPH);
+        ws
+    }
+
+    fn step_named<'a>(graph: &'a WorkflowGraph, name: &str) -> &'a RunStep {
+        graph
+            .steps
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("no step {name}"))
+    }
+
+    #[test]
+    fn a_label_in_a_steps_own_needs_holds_back_that_step_alone() {
+        let root = scratch("step_label");
+        member(
+            &root,
+            ".",
+            "build_backend = \"bazel\"\n[workspace]\numbrella = true\n",
+        );
+        let web = member(&root, "web", "[workspace]\nname = \"web\"\n");
+        workflow(
+            &web,
+            "build",
+            "[[steps]]\nname = \"compile\"\nrun = \"true\"\n\
+             needs = [\"//proto:gen\", \"@m//:lib\"]\n\
+             [[steps]]\nname = \"lint\"\nrun = \"true\"\n\
+             [[steps]]\nname = \"all\"\nbazel = \"api/...\"\nneeds = [\"compile\"]\n",
+        );
+        let ws = Workspace::load(&root).unwrap();
+        ws.assume_bazel_graph(BAZEL_GRAPH);
+        let graph = build(&ws, "build", &Selection::default()).unwrap();
+        let mut compile = needs_of(&graph, "web:compile");
+        compile.sort();
+        assert_eq!(compile, ["//proto:gen", "@m//:lib"]);
+        assert!(needs_of(&graph, "web:lint").is_empty());
+        assert!(step_named(&graph, "//proto:gen").bazel.is_some());
+        // A pattern stays a pattern; a short form is read from the root.
+        let all = step_named(&graph, "web:all");
+        assert_eq!(all.bazel.as_deref(), Some("//api/..."));
+
+        // A label Bazel doesn't know is a compile error, not a failed run.
+        workflow(
+            &web,
+            "build",
+            "[[steps]]\nname = \"compile\"\nrun = \"true\"\nneeds = [\"//proto:nope\"]\n",
+        );
+        let ws = Workspace::load(&root).unwrap();
+        ws.assume_bazel_graph(BAZEL_GRAPH);
+        let err = build(&ws, "build", &Selection::default()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Bazel has no target //proto:nope"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn a_bazel_label_in_needs_becomes_a_node_of_its_own() {
+        let ws = labelled(
+            "bazel_label",
+            "mixed",
+            r#"["//api:server", "@@//proto:gen"]"#,
+        );
+        let graph = build(
+            &ws,
+            "build",
+            &Selection {
+                only: vec!["web".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let server = step_named(&graph, "//api:server");
+        assert_eq!(server.bazel.as_deref(), Some("//api:server"));
+        assert_eq!(server.workspace.as_deref(), Some("api"));
+        assert!(
+            server
+                .run
+                .as_deref()
+                .unwrap()
+                .contains("build -- '//api:server'")
+        );
+        // Ordered by Bazel's own graph: the server needs the generator.
+        assert_eq!(server.needs, ["//proto:gen"]);
+        assert!(step_named(&graph, "//proto:gen").needs.is_empty());
+        // The workflow waits for both, at its entry step.
+        let mut entry = needs_of(&graph, "web:compile");
+        entry.sort();
+        assert_eq!(entry, ["//api:server", "//proto:gen"]);
+        // A `bazel:` step gets the command it stands for, and keeps its mark.
+        let image = step_named(&graph, "web:image");
+        assert_eq!(image.bazel.as_deref(), Some("//tools:lint"));
+        assert!(image.run.as_deref().unwrap().contains("'//tools:lint'"));
+    }
+
+    #[test]
+    fn mixed_resolves_a_name_as_ciabatta_first_and_bazel_second() {
+        // `proto:build` is a ciabatta workflow and a Bazel target: ciabatta's
+        // wins. `proto:gen` is only a Bazel target. `tools:lint` too.
+        let ws = labelled(
+            "bazel_short",
+            "mixed",
+            r#"["proto:build", "proto:gen", "tools:lint"]"#,
+        );
+        let graph = build(
+            &ws,
+            "build",
+            &Selection {
+                only: vec!["web".to_string()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut entry = needs_of(&graph, "web:compile");
+        entry.sort();
+        assert_eq!(entry, ["//proto:gen", "//tools:lint", "proto:compile"]);
+        // Neither one: the error says both were tried.
+        let ws = labelled("bazel_short_missing", "mixed", r#"["proto:nope"]"#);
+        let err = format!(
+            "{:#}",
+            build(&ws, "build", &Selection::default()).unwrap_err()
+        );
+        assert!(err.contains("isn't a Bazel target either"), "{err}");
+    }
+
+    #[test]
+    fn a_bazel_label_under_the_ciabatta_backend_says_how_to_turn_bazel_on() {
+        let ws = labelled("bazel_off", "ciabatta", r#"["//api:server"]"#);
+        let err = format!(
+            "{:#}",
+            build(&ws, "build", &Selection::default()).unwrap_err()
+        );
+        assert!(err.contains("build_backend: mixed"), "{err}");
+        let ws = labelled("bazel_unknown", "bazel", r#"["//api:nope"]"#);
+        let err = format!(
+            "{:#}",
+            build(&ws, "build", &Selection::default()).unwrap_err()
+        );
+        assert!(err.contains("Bazel has no target //api:nope"), "{err}");
     }
 
     #[test]

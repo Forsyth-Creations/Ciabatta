@@ -61,6 +61,15 @@ impl Report {
 /// Lint the workspace rooted at `root`.
 pub fn lint(root: &Path) -> Result<Report> {
     let (workspace, broken) = Workspace::load_lenient(root)?;
+    lint_loaded(root, &workspace, broken)
+}
+
+/// [`lint`], for a workspace already loaded.
+fn lint_loaded(
+    root: &Path,
+    workspace: &Workspace,
+    broken: Vec<(std::path::PathBuf, anyhow::Error)>,
+) -> Result<Report> {
     let mut report = Report {
         members: workspace.members.len(),
         ..Default::default()
@@ -106,23 +115,23 @@ pub fn lint(root: &Path) -> Result<Report> {
     for (member, unit) in &units {
         let mut problems: Vec<(String, anyhow::Error)> = Vec::new();
         let own_file = workflow_file_of(root, member, &unit.workflow);
-        if let Err(error) = graph::build(&workspace, &unit.workflow, &selection(unit, true)) {
+        if let Err(error) = graph::build(workspace, &unit.workflow, &selection(unit, true)) {
             problems.push((own_file.clone(), error));
         }
         for spec in &member.meta.depends_on {
-            if let Err(error) = graph::parse_dependency(&workspace, unit, spec, false) {
+            if let Err(error) = graph::dependency_of(workspace, unit, spec, false) {
                 problems.push((config_file_of(root, &member.dir), error));
             }
         }
         if let Some(workflow) = member.workflows.get(&unit.workflow) {
             for spec in &workflow.needs {
-                if let Err(error) = graph::parse_dependency(&workspace, unit, spec, true) {
+                if let Err(error) = graph::dependency_of(workspace, unit, spec, true) {
                     problems.push((own_file.clone(), error));
                 }
             }
         }
         if problems.is_empty()
-            && let Err(error) = graph::unit_dependencies(&workspace, unit)
+            && let Err(error) = graph::unit_dependencies(workspace, unit)
         {
             // What the entries can't say one at a time: a self-dependency.
             problems.push((own_file.clone(), error));
@@ -146,19 +155,39 @@ pub fn lint(root: &Path) -> Result<Report> {
         }
     }
 
+    // Under `mixed`, one name can mean a ciabatta workflow and a Bazel target
+    // at once. The workflow wins, which is right for whoever wrote it and a
+    // surprise for whoever meant the target — so say where it can happen.
+    if workspace.build_backend == super::bazel::BuildBackend::Mixed {
+        match workspace.bazel() {
+            Ok(bazel) => {
+                for problem in overlaps(workspace, bazel) {
+                    if seen.insert(problem.message.clone()) {
+                        report.problems.push(problem);
+                    }
+                }
+            }
+            Err(error) => report.problems.push(Problem {
+                unit: None,
+                file: config_file_of(root, root),
+                message: format!("{error:#}"),
+            }),
+        }
+    }
+
     // Pass 3: each healthy unit with everything it pulls in.
     for (member, unit) in &units {
-        if failed.contains(unit) || pulls_in_failed(&workspace, unit, &failed) {
+        if failed.contains(unit) || pulls_in_failed(workspace, unit, &failed) {
             continue;
         }
-        let result = graph::build(&workspace, &unit.workflow, &selection(unit, false))
+        let result = graph::build(workspace, &unit.workflow, &selection(unit, false))
             .and_then(|compiled| {
                 let steps = compiled.steps.clone();
                 graph::into_run(compiled)?;
                 Ok(steps)
             })
             .and_then(|steps| {
-                missing_registries(&workspace, root, &steps)
+                missing_registries(workspace, root, &steps)
                     .into_iter()
                     .next()
                     .map_or(Ok(()), Err)
@@ -177,6 +206,51 @@ pub fn lint(root: &Path) -> Result<Report> {
     }
 
     Ok(report)
+}
+
+/// Names that are both a ciabatta workflow (or sub-workspace) and a Bazel
+/// target, under `build_backend: mixed`.
+///
+/// `api:build` is the `build` workflow of sub-workspace `api` and, in Bazel's
+/// short spelling, the target `//api:build`; a bare `api` is the sub-workspace
+/// and `//api:api`. Resolution prefers ciabatta's, so each is reported with
+/// how to say the other.
+fn overlaps(workspace: &Workspace, bazel: &super::bazel::Bazel) -> Vec<Problem> {
+    let root = &workspace.root;
+    let mut out = Vec::new();
+    for member in &workspace.members {
+        let file = config_file_of(root, &member.dir);
+        let mut names: Vec<(String, Option<String>)> = vec![(member.name.clone(), None)];
+        names.extend(
+            member
+                .workflows
+                .keys()
+                .map(|w| (format!("{}:{w}", member.name), Some(w.clone()))),
+        );
+        for (name, workflow) in names {
+            let Some(label) = super::bazel::short_form(&name) else {
+                continue;
+            };
+            if !bazel.graph.nodes.contains(&label) {
+                continue;
+            }
+            let what = match &workflow {
+                Some(w) => format!("the '{w}' workflow of sub-workspace '{}'", member.name),
+                None => format!("sub-workspace '{}'", member.name),
+            };
+            out.push(Problem {
+                unit: workflow.map(|_| name.clone()),
+                file: file.clone(),
+                message: format!(
+                    "'{name}' names both {what} and the Bazel target {label} \
+                     (build_backend is 'mixed'). A dependency on '{name}' means the \
+                     ciabatta one; write '{label}' for the Bazel target, or rename one of \
+                     them so the name says which."
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// Whether anything `unit` depends on, transitively, already failed — in
@@ -323,6 +397,48 @@ mod tests {
             &format!("{dir}/.ciabatta/ciabatta.yaml"),
             &format!("workspace:\n  name: {name}\n"),
         );
+    }
+
+    #[test]
+    fn mixed_mode_reports_a_name_that_is_both_ciabatta_and_bazel() {
+        let root = scratch("overlap");
+        write(
+            &root,
+            ".ciabatta/ciabatta.yaml",
+            "build_backend: mixed\nworkspace:\n  umbrella: true\n",
+        );
+        member(&root, "proto", "proto");
+        write(
+            &root,
+            "proto/.ciabatta/workflows/build.yaml",
+            "steps:\n  - name: gen\n    run: \"true\"\n",
+        );
+        let (workspace, broken) = Workspace::load_lenient(&root).unwrap();
+        workspace.assume_bazel_graph(
+            "\"//proto:build\" -> \"//proto:x.txt\"\n\"//proto:proto\"\n\"//proto:other\"\n",
+        );
+        let report = lint_loaded(&root, &workspace, broken).unwrap();
+        let messages: Vec<&str> = report.problems.iter().map(|p| p.message.as_str()).collect();
+        assert_eq!(messages.len(), 2, "{messages:#?}");
+        assert!(messages.iter().any(
+            |m| m.contains("'proto:build' names both the 'build' workflow")
+                && m.contains("//proto:build")
+        ));
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.contains("'proto' names both sub-workspace 'proto'"))
+        );
+
+        // The same names under `bazel` aren't ambiguous: ciabatta's can't be named.
+        write(
+            &root,
+            ".ciabatta/ciabatta.yaml",
+            "build_backend: bazel\nworkspace:\n  umbrella: true\n",
+        );
+        let (workspace, broken) = Workspace::load_lenient(&root).unwrap();
+        workspace.assume_bazel_graph("\"//proto:build\"\n\"//proto:proto\"\n");
+        assert!(lint_loaded(&root, &workspace, broken).unwrap().is_clean());
     }
 
     #[test]

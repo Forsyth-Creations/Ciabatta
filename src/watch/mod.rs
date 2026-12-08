@@ -836,8 +836,15 @@ fn compile(pattern: &str, is_regex: bool) -> Result<Regex> {
 
 /// Path to the sidecar file for `command`: `~/.ciabatta/watch/watch-<hash>.json`.
 fn persist_path_for(command: &str) -> Result<PathBuf> {
-    let home = home_dir().context("Could not determine your home directory (HOME is unset)")?;
-    let dir = home.join(".ciabatta").join("watch");
+    // Tests make a sidecar per fake command; written under the real home they
+    // piled up in `~/.ciabatta/watch` by the thousand, one batch per run.
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("ciab_watch_sidecars_{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = home_dir()
+        .context("Could not determine your home directory (HOME is unset)")?
+        .join(".ciabatta")
+        .join("watch");
     std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     Ok(dir.join(format!("watch-{}.json", stable_hash(command))))
 }
@@ -851,6 +858,7 @@ fn stable_hash(s: &str) -> String {
 }
 
 /// Locate the user's home directory without an extra dependency.
+#[cfg(not(test))]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

@@ -141,6 +141,9 @@ fn badges(step: &RunStep) -> Option<String> {
     if step.warn_on_error {
         tags.push("warn on error".to_string());
     }
+    if step.greedy {
+        tags.push("greedy".to_string());
+    }
     if !step.when.is_empty() || !step.skip_if.is_empty() {
         tags.push("conditional".to_string());
     }

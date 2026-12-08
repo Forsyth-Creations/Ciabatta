@@ -279,6 +279,15 @@ pub struct RunStep {
     #[serde(default)]
     #[serde(skip_serializing_if = "crate::format::is_false")]
     pub warn_on_error: bool,
+    /// Run this step on its own. A greedy step waits for its `needs` like any
+    /// other, then also for every step already running to finish; while it
+    /// runs, nothing else starts. For a stage that wants the whole machine — a
+    /// link that eats all the memory, a benchmark, anything that fights over a
+    /// port or a lock file — in an otherwise parallel graph. Background tasks
+    /// are not stopped for it.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::format::is_false")]
+    pub greedy: bool,
 
     // ─── Phase & placement ──────────────────────────────────────────────────
     /// The special, identifiable phase this step belongs to: `setup`, `build`,

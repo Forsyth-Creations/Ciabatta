@@ -390,6 +390,8 @@ export interface RunSummary extends Timed {
   args?: string[];
   /** The env profile it ran under. */
   env_profile?: string | null;
+  /** Tags put on the run to find it again. */
+  tags?: string[];
 }
 
 /** How long the daemon keeps a finished run and its logs. */
@@ -657,6 +659,16 @@ export function useRerunRun() {
         ...(env ? { env } : {}),
         ...(fromFailed ? { from_failed: true } : {}),
       }),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: runKeys.runs }),
+  });
+}
+
+/** Replace a run's tags (the list sent is the list kept). */
+export function useSetRunTags() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, tags }: { id: number; tags: string[] }) =>
+      api.post<RunSummary>(`/api/run/runs/${id}/tags`, { tags }),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: runKeys.runs }),
   });
 }

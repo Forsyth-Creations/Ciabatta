@@ -4769,6 +4769,9 @@ workflow name. Small packages can write them inline under `workflows:` instead
       warn_on_error: true                   # or: its failure is only a
                                             # warning — dependents still run
                                             # and the run still succeeds
+      greedy: true                          # runs alone: waits for running
+                                            # steps to finish, and nothing
+                                            # starts beside it
       kind: push                            # push | pull select the built-in
                                             # registry transfer; setup | build |
                                             # test | deploy | anything else is
@@ -5453,6 +5456,9 @@ workflow name. Small packages can write them inline under `workflows:` instead
       warn_on_error: true                   # or: its failure is only a
                                             # warning — dependents still run
                                             # and the run still succeeds
+      greedy: true                          # runs alone: waits for running
+                                            # steps to finish, and nothing
+                                            # starts beside it
       kind: push                            # push | pull select the built-in
                                             # registry transfer; setup | build |
                                             # test | deploy | anything else is

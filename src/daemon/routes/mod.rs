@@ -103,3 +103,69 @@ impl axum::response::IntoResponse for RouteError {
 
 /// Result alias for route handlers.
 pub type RouteResult<T> = std::result::Result<T, RouteError>;
+
+/// The longest tag accepted, in characters.
+const MAX_TAG_LEN: usize = 64;
+/// The most tags one run or watch session may carry.
+const MAX_TAGS: usize = 32;
+
+/// Clean up a tag list for a run or a watch session: trim each tag, drop
+/// empty ones, and drop repeats (ignoring case, keeping the first spelling),
+/// preserving the order they were given in.
+///
+/// Tags are what someone searches for later, so "Nightly" and "nightly " being
+/// two different tags would be a trap rather than a feature.
+pub fn normalize_tags(tags: Vec<String>) -> RouteResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            continue;
+        }
+        if tag.chars().count() > MAX_TAG_LEN {
+            return Err(RouteError::bad_request(format!(
+                "A tag can be at most {MAX_TAG_LEN} characters."
+            )));
+        }
+        if out.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            continue;
+        }
+        out.push(tag.to_string());
+    }
+    if out.len() > MAX_TAGS {
+        return Err(RouteError::bad_request(format!(
+            "At most {MAX_TAGS} tags, please."
+        )));
+    }
+    Ok(out)
+}
+
+/// Whether a tag list carries `wanted`, ignoring case — the `?tag=` filter on
+/// the run and watch lists.
+pub fn has_tag(tags: &[String], wanted: &str) -> bool {
+    tags.iter().any(|t| t.eq_ignore_ascii_case(wanted.trim()))
+}
+
+#[cfg(test)]
+mod tag_tests {
+    use super::*;
+
+    #[test]
+    fn tags_are_trimmed_and_deduped_ignoring_case() {
+        let tags = normalize_tags(vec![
+            " nightly ".into(),
+            "".into(),
+            "Nightly".into(),
+            "flaky".into(),
+        ])
+        .unwrap();
+        assert_eq!(tags, vec!["nightly".to_string(), "flaky".to_string()]);
+        assert!(has_tag(&tags, "NIGHTLY"));
+        assert!(!has_tag(&tags, "night"));
+    }
+
+    #[test]
+    fn overlong_tags_are_refused() {
+        assert!(normalize_tags(vec!["x".repeat(65)]).is_err());
+    }
+}

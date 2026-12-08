@@ -40,7 +40,9 @@ export type RunStatus =
   | { kind: "running" }
   | { kind: "exited"; code: number }
   | { kind: "signaled" }
-  | { kind: "failed"; code: string };
+  | { kind: "failed"; code: string }
+  /** The daemon restarted while it ran; the output up to then was kept. */
+  | { kind: "interrupted" };
 
 export interface SessionSummary {
   id: number;
@@ -53,6 +55,8 @@ export interface SessionSummary {
   created_at: string;
   running: boolean;
   lines: number;
+  /** Tags put on the session to find it again. */
+  tags?: string[];
 }
 
 /** The snapshot payload, also the shape of each SSE frame. */
@@ -109,6 +113,17 @@ export function useCloseSession() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: number) => api.delete(`/api/watch/sessions/${id}`),
+    onSuccess: () =>
+      queryClient.invalidateQueries({ queryKey: watchKeys.sessions }),
+  });
+}
+
+/** Replace a session's tags (the list sent is the list kept). */
+export function useSetSessionTags() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, tags }: { id: number; tags: string[] }) =>
+      api.post<SessionSummary>(`/api/watch/sessions/${id}/tags`, { tags }),
     onSuccess: () =>
       queryClient.invalidateQueries({ queryKey: watchKeys.sessions }),
   });

@@ -684,6 +684,24 @@ async fn run_dag(
                 })
                 .collect();
 
+            // `greedy`: a greedy step runs alone. While one is running nothing
+            // else starts, and once one is ready nothing else starts either —
+            // the steps in flight drain, then it goes up by itself. Holding the
+            // rest back is what stops a wide graph from starving it of the gap
+            // it needs.
+            if resolved
+                .steps
+                .iter()
+                .any(|s| s.greedy && state.get(s.name.as_str()) == Some(&StepState::Running))
+            {
+                break;
+            }
+            let ready = match ready.iter().find(|s| s.greedy) {
+                Some(greedy) if in_flight.is_empty() => vec![*greedy],
+                Some(_) => break,
+                None => ready,
+            };
+
             for step in ready {
                 if in_flight.len() >= jobs {
                     break;
@@ -2490,6 +2508,55 @@ mod tests {
             "a\nbb\n"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A greedy step runs alone: whatever was already running finishes before
+    /// it starts, and nothing starts until it is done, even with jobs to spare.
+    #[tokio::test]
+    async fn a_greedy_step_never_overlaps_another() {
+        let root = std::env::temp_dir().join(format!("ciab_greedy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let slow = |name: &str| step(name, "sleep 0.2");
+        let mut hog = step("hog", "sleep 0.2");
+        hog.greedy = true;
+        let mut tail = step("tail", "true");
+        tail.needs = vec!["hog".into()];
+
+        let (result, updates) = drive_jobs(
+            vec![slow("a"), hog, slow("b"), slow("c"), tail],
+            &root,
+            None,
+            Some(8),
+            None,
+        )
+        .await;
+        assert!(result.is_ok(), "{result:?}");
+
+        let order: Vec<(bool, String)> = updates
+            .iter()
+            .filter_map(|u| match u {
+                ProgressUpdate::StepStarted { step, .. } => Some((true, step.clone())),
+                ProgressUpdate::StepFinished { step, .. } => Some((false, step.clone())),
+                _ => None,
+            })
+            .collect();
+        let at = |start: bool, name: &str| {
+            order
+                .iter()
+                .position(|(s, n)| *s == start && n == name)
+                .unwrap_or_else(|| panic!("{name} never {start}: {order:?}"))
+        };
+        let (hog_start, hog_end) = (at(true, "hog"), at(false, "hog"));
+        for other in ["a", "b", "c", "tail"] {
+            let (start, end) = (at(true, other), at(false, other));
+            assert!(
+                end < hog_start || start > hog_end,
+                "{other} overlapped the greedy step: {order:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Two steps that need nothing from each other run at the same time.

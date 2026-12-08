@@ -33,6 +33,8 @@ export interface WorkflowStep {
   continue_on_error: boolean;
   /** A failure is only a warning: dependents run, the run still succeeds. */
   warn_on_error?: boolean;
+  /** Runs alone: nothing else runs while it does. */
+  greedy?: boolean;
   recover: boolean;
   on_error: string | null;
   /** Variables this step sets for itself, on top of the run's environment. */

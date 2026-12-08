@@ -281,6 +281,9 @@ pub async fn serve(ports: &[u16]) -> Result<()> {
     }
 
     let token = auth::generate_token();
+    let runs = routes::run::Runs::new();
+    // Watch sessions expire on the run history's retention setting.
+    let watch = Arc::new(routes::watch::Sessions::open(runs.ttl().ttl_hours));
     let state = AppState {
         token: token.clone(),
         version: env!("CARGO_PKG_VERSION"),
@@ -289,9 +292,9 @@ pub async fn serve(ports: &[u16]) -> Result<()> {
         projects: Arc::new(Registry::open()?),
         todos: Arc::new(crate::todo::Store::open()?),
         per_project: Arc::new(Mutex::new(HashMap::new())),
-        watch: Arc::new(routes::watch::Sessions::new()),
+        watch,
         analyze: routes::analyze::Running::new(),
-        runs: routes::run::Runs::new(),
+        runs,
         chess: crate::chess::Lan::new(),
         shutdown: Arc::new(Notify::new()),
     };

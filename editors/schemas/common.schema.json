@@ -377,6 +377,11 @@
           "default": false,
           "description": "Treat this step failing as a warning: the failure is reported, but the step counts as done — its dependents still run, and the run still succeeds. Unlike `continue_on_error`, nothing is skipped and the run doesn't fail at the end."
         },
+        "greedy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run this step on its own: once its `needs` are met it also waits for every running step to finish, and nothing else starts until it is done. For a stage that wants the whole machine (a memory-hungry link, a benchmark, a shared port or lock). Background tasks keep running."
+        },
         "kind": {
           "type": "string",
           "description": "The phase this step belongs to. Free-form and cosmetic (it labels the node on the graph) except for `push` and `pull`, which select the built-in registry action, and `release-push` and `release-pull`, which publish or fetch a versioned release (see `release`), and `assume_role`, which takes on an IAM role for the steps that need it (see `role`).",

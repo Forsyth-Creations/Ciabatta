@@ -316,6 +316,11 @@ const ENDPOINTS: EndpointGroup[] = [
         note: "Watch for a pattern. /triggers/delete removes one.",
       },
       {
+        method: "POST",
+        path: "/api/watch/sessions/{id}/tags",
+        note: "Replace a session's tags: { tags: [...] }. Kept with the session. GET /api/watch/sessions?tag= lists only sessions carrying one; GET /api/watch/tags lists every tag in use.",
+      },
+      {
         method: "GET",
         path: "/api/watch/triage",
         note: "Compare two sessions: a, b, threshold (0–1), ignore (regex). Groups lines by shape into only_a, only_b, similar and common.",
@@ -401,6 +406,11 @@ const ENDPOINTS: EndpointGroup[] = [
         method: "POST",
         path: "/api/run/runs/{id}/rerun",
         note: "Start a finished run again: { env?, from_failed? }. With from_failed, the steps that passed are carried over.",
+      },
+      {
+        method: "POST",
+        path: "/api/run/runs/{id}/tags",
+        note: "Replace a run's tags: { tags: [...] }. Kept with the run. GET /api/run/runs?tag= lists only runs carrying one; GET /api/run/tags lists every tag in use.",
       },
       {
         method: "GET",
@@ -2832,6 +2842,10 @@ steps:
               "warn_on_error",
               "Treat a failure as a warning: the step counts as done, its dependents run, and the run still succeeds.",
             ],
+            [
+              "greedy",
+              "Run this step alone: it waits for whatever is already running to finish, and nothing else starts until it's done. See A step that runs alone.",
+            ],
             ["on_error", "Jump to this recovery node instead of aborting."],
             ["tags / owner", "Labels and ownership for this step alone."],
             [
@@ -2857,6 +2871,27 @@ steps:
           <C>persistent:</C> key was removed in 0.9.0, and a config still
           setting it to <C>true</C> is refused with these directions.
         </Alert>
+
+        <SubHeading>A step that runs alone</SubHeading>
+        <P>
+          Steps whose <C>needs</C> are met run side by side. A step that wants
+          the whole machine to itself — a link that eats every gigabyte of
+          memory, a benchmark, two things that fight over one port or lock
+          file — says <C>greedy: true</C>:
+        </P>
+        <Pre>{`  - name: link
+    run: cargo build --release
+    needs: [codegen]
+    greedy: true                 # nothing else runs while this does`}</Pre>
+        <P>
+          A greedy step still waits for its <C>needs</C>. Once they are met it
+          also waits for every step already running to finish, and while it
+          waits nothing new starts, so it isn&apos;t held up behind a stream of
+          other ready steps. While it runs, nothing else starts. When it ends,
+          the graph goes back to running in parallel. Background tasks keep
+          running throughout: the graph never waits for them. The Workspace
+          page and <C>ciabatta list</C> mark the step <em>greedy</em>.
+        </P>
 
         <SubHeading>Publishing is a step too</SubHeading>
         <P>
@@ -3739,6 +3774,22 @@ ciabatta dev --respawn --gui         # the same, watched here`}</Pre>
           The bin icon on a run deletes that one; a run still going has to be
           stopped first.
         </P>
+
+        <SubHeading>Tag runs to find them again</SubHeading>
+        <P>
+          Each run in the list, and the header of a run&apos;s own page, has a
+          tag icon. Click it, type a tag (<C>nightly</C>, <C>release-candidate</C>
+          , <C>flaky-repro</C>), and press Enter. A run can carry as many tags
+          as you like. The ✕ on a chip removes it. Tags are saved with the run,
+          so they survive a daemon restart, and they expire with the run.
+        </P>
+        <P>
+          <strong>Filter by tag</strong> above the list shows only the runs
+          that carry every tag you pick. Clicking a tag chip on a run adds it
+          to the filter. Tags ignore case: <C>Nightly</C> and <C>nightly</C>{" "}
+          are the same tag. Watch sessions are tagged the same way, on the
+          Watch page.
+        </P>
         <SubHeading>Edit the graph</SubHeading>
         <P>
           <strong>Edit graph</strong> in a run&apos;s header switches its graph
@@ -4371,7 +4422,15 @@ ciabatta.pause("Flip the maintenance switch, then continue")`}</Pre>
                 <Link to="/watch">Watch</Link>
               </strong>{" "}
               — <C>ciabatta watch &lt;command&gt;</C> streams any long-running
-              command here, so Ctrl-C detaches instead of killing it.
+              command here, so Ctrl-C detaches instead of killing it. Sessions
+              and their output are kept in <C>~/.ciabatta/watch/sessions/</C>,
+              so they survive restarting the daemon. One the restart cut short
+              comes back marked <em>interrupted</em>, with everything it printed
+              up to then. Finished sessions expire on the run history&apos;s{" "}
+              <strong>Keep run logs</strong> setting, checked when the daemon
+              starts. Use the tag icon on a session to tag it, and{" "}
+              <strong>Filter by tag</strong> to find it again. Discarding a
+              session deletes it for good.
             </>,
             <>
               <strong>

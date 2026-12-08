@@ -47,6 +47,8 @@ pub fn router() -> Router<AppState> {
         .route("/api/run/inputs", get(inputs))
         .route("/api/run/runs/{id}/stop", post(stop))
         .route("/api/run/runs/{id}/rerun", post(rerun))
+        .route("/api/run/runs/{id}/tags", post(set_tags))
+        .route("/api/run/tags", get(all_tags))
 }
 
 /// Take a lock, surviving a poisoned one.
@@ -98,6 +100,8 @@ pub struct Run {
     pub seq: Arc<AtomicU64>,
     /// Notified whenever `seq` moves.
     pub changed: Arc<tokio::sync::Notify>,
+    /// Labels someone put on the run to find it again. Persisted with it.
+    pub tags: Mutex<Vec<String>>,
 }
 
 impl Run {
@@ -132,6 +136,7 @@ impl Run {
             "solo": self.request.solo,
             "args": self.request.args,
             "env_profile": self.request.env_profile,
+            "tags": *lock(&self.tags),
         })
     }
 }
@@ -198,6 +203,7 @@ impl Runs {
                     cancel: Arc::new(runner::Cancel::default()),
                     seq: Arc::new(AtomicU64::new(0)),
                     changed: Arc::new(tokio::sync::Notify::new()),
+                    tags: Mutex::new(stored.tags),
                 }),
             );
         }
@@ -225,6 +231,7 @@ impl Runs {
             root: run.root.clone(),
             request: run.request.clone(),
             state: lock(&run.state).clone(),
+            tags: lock(&run.tags).clone(),
         });
     }
 
@@ -237,7 +244,7 @@ impl Runs {
     }
 
     /// The TTL settings, or the defaults when there is no store.
-    fn ttl(&self) -> crate::daemon::run_store::Settings {
+    pub fn ttl(&self) -> crate::daemon::run_store::Settings {
         self.store
             .as_ref()
             .map(|s| s.settings())
@@ -445,6 +452,9 @@ async fn workflows(
 pub struct ListQuery {
     #[serde(default)]
     project: Option<String>,
+    /// Only runs carrying this tag (ignoring case).
+    #[serde(default)]
+    tag: Option<String>,
 }
 
 /// Every run, newest first — or only one project's, with `?project=`.
@@ -477,6 +487,12 @@ async fn list(
             .list()
             .iter()
             .filter(|run| query.project.as_ref().is_none_or(|p| &run.project == p))
+            .filter(|run| {
+                query
+                    .tag
+                    .as_deref()
+                    .is_none_or(|tag| super::has_tag(&lock(&run.tags), tag))
+            })
             .map(|r| r.summary())
             .collect(),
     )
@@ -692,6 +708,7 @@ async fn start(
         cancel: cancel.clone(),
         seq: Arc::new(AtomicU64::new(0)),
         changed: Arc::new(tokio::sync::Notify::new()),
+        tags: Mutex::new(Vec::new()),
     });
 
     let id = run.id;
@@ -1143,6 +1160,49 @@ async fn remove(State(state): State<AppState>, Path(id): Path<u64>) -> RouteResu
     }
     state.runs.remove(id);
     Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+pub struct TagsPayload {
+    tags: Vec<String>,
+}
+
+/// Replace a run's tags. The list sent is the list kept — a set, not a merge —
+/// so removing a tag is sending the list without it. Allowed on a run in
+/// flight as well as a finished one.
+async fn set_tags(
+    State(state): State<AppState>,
+    Path(id): Path<u64>,
+    Json(payload): Json<TagsPayload>,
+) -> RouteResult<Json<Value>> {
+    let run = get_run(&state, id)?;
+    let tags = super::normalize_tags(payload.tags)?;
+    *lock(&run.tags) = tags;
+    state.runs.save(&run);
+    // Push a frame to anyone watching the run, so the change shows at once.
+    run.seq.fetch_add(1, Ordering::Relaxed);
+    run.changed.notify_waiters();
+    Ok(Json(run.summary()))
+}
+
+/// Every tag in use on a run (optionally one project's), for suggestions.
+async fn all_tags(
+    State(state): State<AppState>,
+    axum::extract::Query(query): axum::extract::Query<ListQuery>,
+) -> Json<Vec<String>> {
+    let mut tags: Vec<String> = Vec::new();
+    for run in state.runs.list() {
+        if query.project.as_ref().is_some_and(|p| &run.project != p) {
+            continue;
+        }
+        for tag in lock(&run.tags).iter() {
+            if !super::has_tag(&tags, tag) {
+                tags.push(tag.clone());
+            }
+        }
+    }
+    tags.sort_by_key(|t| t.to_lowercase());
+    Json(tags)
 }
 
 /// How long run history is kept.

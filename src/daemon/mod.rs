@@ -20,6 +20,7 @@ pub mod projects;
 pub mod routes;
 pub mod run_store;
 pub mod schemas;
+pub mod watch_store;
 
 use std::io::ErrorKind;
 use std::path::PathBuf;

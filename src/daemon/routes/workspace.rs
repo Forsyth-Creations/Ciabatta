@@ -397,6 +397,7 @@ fn step_json(step: &crate::run::RunStep) -> Value {
         "bazel": step.bazel,
         "continue_on_error": step.continue_on_error,
         "warn_on_error": step.warn_on_error,
+        "greedy": step.greedy,
         "recover": step.recover,
         "on_error": step.on_error,
         "env": env,

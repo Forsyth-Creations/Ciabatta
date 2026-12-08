@@ -58,6 +58,9 @@ pub struct StoredRun {
     /// docs).
     pub request: CreatePayload,
     pub state: GuiState,
+    /// Labels someone put on the run to find it again.
+    #[serde(default)]
+    pub tags: Vec<String>,
 }
 
 /// How long run records are kept.
@@ -250,6 +253,7 @@ mod tests {
             request: serde_json::from_str("{\"project\":\"p\",\"workflow\":\"build\"}")
                 .expect("payload parses"),
             state: GuiState::default(),
+            tags: vec!["nightly".into()],
         }
     }
 
@@ -262,6 +266,7 @@ mod tests {
         assert_eq!(restored.len(), 1);
         assert_eq!(restored[0].id, 7);
         assert_eq!(restored[0].workflows, vec!["build".to_string()]);
+        assert_eq!(restored[0].tags, vec!["nightly".to_string()]);
 
         store.delete(7);
         assert!(store.load_all().is_empty());

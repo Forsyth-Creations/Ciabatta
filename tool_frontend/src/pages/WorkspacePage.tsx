@@ -513,6 +513,11 @@ function StepBadges({ step }: { step: WorkflowStep }) {
           />
         </Tooltip>
       )}
+      {step.greedy && (
+        <Tooltip title="Runs alone: waits for running steps to finish, and nothing else starts until it's done">
+          <Chip size="small" variant="outlined" color="info" label="greedy" />
+        </Tooltip>
+      )}
       {step.requires.map((tool) => (
         <Chip
           key={tool}

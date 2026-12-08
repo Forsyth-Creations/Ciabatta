@@ -40,6 +40,7 @@ import {
   useNow,
   useRuns,
   useSetRunSettings,
+  useSetRunTags,
   useStartRun,
   type RunSummary,
 } from "../api/run";
@@ -53,6 +54,7 @@ import {
   RequireProject,
 } from "../components/Page";
 import { monoFontStack } from "../theme";
+import { hasAllTags, TagEditor, TagFilter, tagsIn } from "../components/Tags";
 
 const RunLink = styled(Link)(({ theme }) => ({
   fontFamily: monoFontStack,
@@ -103,6 +105,16 @@ function Launcher({ project }: { project: string }) {
   // Values typed into the missing-variable prompt. They persist across
   // attempts, so answering a second round of prompts doesn't lose the first.
   const [env, setEnv] = useState<Record<string, string>>({});
+  // Narrow the run list to runs carrying every one of these tags.
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const knownTags = tagsIn(runs);
+  const pickTag = (tag: string) =>
+    setTagFilter((now) =>
+      now.some((t) => t.toLowerCase() === tag.toLowerCase())
+        ? now
+        : [...now, tag],
+    );
+  const shownRuns = (runs ?? []).filter((r) => hasAllTags(r.tags, tagFilter));
   const [prompting, setPrompting] = useState<string[] | null>(null);
 
   const target = targets.find((t) => t.name === selected);
@@ -326,6 +338,11 @@ function Launcher({ project }: { project: string }) {
       <Stack direction="row" alignItems="baseline" spacing={2} sx={{ mb: 1.5 }}>
         <Typography variant="h3">Runs</Typography>
         <Box sx={{ flexGrow: 1 }} />
+        <TagFilter
+          value={tagFilter}
+          onChange={setTagFilter}
+          options={knownTags}
+        />
         <RetentionControl />
       </Stack>
 
@@ -337,8 +354,19 @@ function Launcher({ project }: { project: string }) {
         </Typography>
       ) : (
         <Stack spacing={1} sx={{ maxWidth: 900 }}>
-          {runs.map((run) => (
-            <RunRow key={run.id} run={run} />
+          {shownRuns.length === 0 && (
+            <Typography variant="body2" color="text.secondary">
+              No run carries{" "}
+              {tagFilter.length === 1 ? "that tag" : "all of those tags"}.
+            </Typography>
+          )}
+          {shownRuns.map((run) => (
+            <RunRow
+              key={run.id}
+              run={run}
+              knownTags={knownTags}
+              onPickTag={pickTag}
+            />
           ))}
         </Stack>
       )}
@@ -353,8 +381,17 @@ function Launcher({ project }: { project: string }) {
  * fifty is finished; which of them *failed* is the only reason anyone is
  * reading the list, and that was the one thing it didn't say.
  */
-function RunRow({ run }: { run: RunSummary }) {
+function RunRow({
+  run,
+  knownTags,
+  onPickTag,
+}: {
+  run: RunSummary;
+  knownTags: string[];
+  onPickTag: (tag: string) => void;
+}) {
   const remove = useDeleteRun();
+  const setTags = useSetRunTags();
   const [confirming, setConfirming] = useState(false);
 
   return (
@@ -380,6 +417,14 @@ function RunRow({ run }: { run: RunSummary }) {
               {run.dry_run && " · dry run"}
               {(run.filter ?? []).length > 0 && ` · ${run.filter.join(" ")}`}
             </Typography>
+            <Box sx={{ mt: 0.5 }}>
+              <TagEditor
+                tags={run.tags}
+                suggestions={knownTags}
+                onPick={onPickTag}
+                onChange={(tags) => setTags.mutate({ id: run.id, tags })}
+              />
+            </Box>
           </Box>
 
           <RunTook run={run} />

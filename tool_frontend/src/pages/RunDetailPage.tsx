@@ -65,6 +65,8 @@ import {
   useChoose,
   useNow,
   useRerunRun,
+  useRuns,
+  useSetRunTags,
   useStopRun,
   undeclaredEnv,
   type WorkflowView,
@@ -78,6 +80,7 @@ import { humanizeBytes } from "../api/cache";
 import type { EnvVar } from "../api/types";
 import { useWorkspace } from "../api/workspace";
 import { LogView } from "../components/LogView";
+import { TagEditor, tagsIn } from "../components/Tags";
 import {
   BoxLayout,
   rowsFor,
@@ -364,6 +367,10 @@ export function RunDetailPage() {
   const [selectedStep, setSelectedStep] = useState<string | null>(null);
   const [recreating, setRecreating] = useState(false);
   const rerun = useRerunRun();
+  const setRunTags = useSetRunTags();
+  // The project's runs, for tag suggestions — and for this run's own tags
+  // once it has finished and its stream has closed.
+  const { data: allRuns } = useRuns(state?.run.project ?? "");
   const [needsEnv, setNeedsEnv] = useState<string[] | null>(null);
   // Which button asked, so the variables typed into the prompt go to the same
   // kind of re-run.
@@ -471,6 +478,13 @@ export function RunDetailPage() {
             {state.run.resumed_from &&
               ` · carries on from ${state.run.resumed_from}`}
           </Typography>
+          <Box sx={{ mt: 0.5 }}>
+            <TagEditor
+              tags={allRuns?.find((r) => r.id === id)?.tags ?? state.run.tags}
+              suggestions={tagsIn(allRuns)}
+              onChange={(tags) => setRunTags.mutate({ id, tags })}
+            />
+          </Box>
         </Box>
         {workflow && <PhaseStrip workflow={workflow} />}
         <Box sx={{ flexGrow: 1 }} />

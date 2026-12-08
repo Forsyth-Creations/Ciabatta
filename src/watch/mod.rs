@@ -11,8 +11,9 @@
 //! them, so a watch survives closing the terminal.
 //!
 //! Bookmarks and triggers **persist to disk** under `~/.ciabatta/watch/`, keyed
-//! by the command string, so they survive restarts. Log lines themselves are
-//! never persisted — they're transient and potentially huge.
+//! by the command string, so they survive restarts. A session's log lines are
+//! journaled by the daemon (see [`crate::daemon::watch_store`]), so a session
+//! and its output survive a daemon restart too.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -37,7 +38,7 @@ pub enum Stream {
 }
 
 /// A single captured line of output.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LogLine {
     pub seq: u64,
     pub ts: String,
@@ -81,13 +82,16 @@ pub struct TriggerHit {
 }
 
 /// The lifecycle of the watched process.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "code", rename_all = "lowercase")]
 pub enum RunStatus {
     Running,
     Exited(i32),
     Signaled,
     Failed(String),
+    /// The daemon restarted while the command was still running. The process
+    /// went with the daemon; its output up to that point was kept.
+    Interrupted,
 }
 
 /// What gets written to / read from the on-disk sidecar file.
@@ -332,6 +336,12 @@ impl WatchState {
         self.changed.notified().await;
     }
 
+    /// Wake every subscriber without changing the buffer — for a change the
+    /// daemon keeps beside it, such as the session's tags.
+    pub fn touch(&self) {
+        self.changed.notify_waiters();
+    }
+
     /// Ask the watched process to stop.
     ///
     /// Sends SIGTERM to the session's whole process **group** on Unix, so the
@@ -401,6 +411,8 @@ impl WatchState {
                 RunStatus::Exited(code) => format!("exited with code {code}"),
                 RunStatus::Signaled => "killed by a signal".to_string(),
                 RunStatus::Failed(code) => format!("failed to start: {code}"),
+                RunStatus::Interrupted =>
+                    "interrupted (the daemon restarted while it ran)".to_string(),
             }
         ));
         out.push_str(&format!("# exported: {}\n", now_rfc3339()));
@@ -454,6 +466,60 @@ impl WatchState {
             .iter()
             .map(|l| (l.seq, l.stream, strip_ansi(&l.text).into_owned()))
             .collect()
+    }
+
+    /// A session read back from disk after a daemon restart: the lines it had,
+    /// the status it ended with, and the bookmarks and triggers its command
+    /// has on file. Nothing is spawned; a restored session is history.
+    ///
+    /// One still marked running is one the last daemon took down with it, so
+    /// it comes back as [`RunStatus::Interrupted`] rather than offering a Stop
+    /// button on a process that no longer exists.
+    pub fn restore(
+        command: &str,
+        max_lines: usize,
+        started_at: String,
+        lines: Vec<LogLine>,
+        next_seq: u64,
+        status: RunStatus,
+    ) -> Result<Self> {
+        let state = Self::new(command, max_lines)?;
+        {
+            let mut inner = state.inner.lock().unwrap();
+            let max = inner.max_lines;
+            let skip = lines.len().saturating_sub(max);
+            inner.lines = lines.into_iter().skip(skip).collect();
+            let after_last = inner.lines.back().map_or(1, |l| l.seq + 1);
+            inner.next_seq = next_seq.max(after_last);
+            inner.started_at = started_at;
+            inner.status = match status {
+                RunStatus::Running => RunStatus::Interrupted,
+                other => other,
+            };
+        }
+        Ok(state)
+    }
+
+    /// Buffered lines with `seq > after`, oldest first, for the journal.
+    pub fn lines_after(&self, after: u64) -> Vec<LogLine> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .lines
+            .iter()
+            .filter(|l| l.seq > after)
+            .cloned()
+            .collect()
+    }
+
+    /// What the journal records about the session besides its lines:
+    /// `(status, started_at, next_seq)`.
+    pub fn journal_info(&self) -> (RunStatus, String, u64) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.status.clone(),
+            inner.started_at.clone(),
+            inner.next_seq,
+        )
     }
 
     /// Search the buffer. Thin public wrapper so the daemon routes can reach
@@ -770,8 +836,15 @@ fn compile(pattern: &str, is_regex: bool) -> Result<Regex> {
 
 /// Path to the sidecar file for `command`: `~/.ciabatta/watch/watch-<hash>.json`.
 fn persist_path_for(command: &str) -> Result<PathBuf> {
-    let home = home_dir().context("Could not determine your home directory (HOME is unset)")?;
-    let dir = home.join(".ciabatta").join("watch");
+    // Tests make a sidecar per fake command; written under the real home they
+    // piled up in `~/.ciabatta/watch` by the thousand, one batch per run.
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("ciab_watch_sidecars_{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = home_dir()
+        .context("Could not determine your home directory (HOME is unset)")?
+        .join(".ciabatta")
+        .join("watch");
     std::fs::create_dir_all(&dir).with_context(|| format!("Failed to create {}", dir.display()))?;
     Ok(dir.join(format!("watch-{}.json", stable_hash(command))))
 }
@@ -785,6 +858,7 @@ fn stable_hash(s: &str) -> String {
 }
 
 /// Locate the user's home directory without an extra dependency.
+#[cfg(not(test))]
 fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))

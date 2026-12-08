@@ -53,7 +53,9 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { api, downloadText } from "../api/client";
 import {
   useSearch,
+  useSetSessionTags,
   useStopSession,
+  useWatchSessions,
   type Bookmark,
   type LogLine,
 } from "../api/watch";
@@ -61,6 +63,7 @@ import { useWatchStream } from "../hooks/useWatchStream";
 import { AnsiText, stripAnsi } from "../components/AnsiText";
 import { ErrorNote, Loading } from "../components/Page";
 import { FindBar, stepMatch } from "../components/FindBar";
+import { TagEditor, tagsIn } from "../components/Tags";
 import { monoFontStack } from "../theme";
 
 const LINE_HEIGHT = 20;
@@ -87,6 +90,12 @@ export function WatchSessionPage() {
 
   const stream = useWatchStream(id);
   const stop = useStopSession();
+  // Tags live on the session record, which the list query already polls —
+  // and unlike the stream it is still there once a finished session's
+  // stream has closed.
+  const { data: sessions } = useWatchSessions();
+  const summary = sessions?.find((s) => s.id === id);
+  const setTags = useSetSessionTags();
 
   const [follow, setFollow] = useState(true);
   const [query, setQuery] = useState("");
@@ -278,9 +287,16 @@ export function WatchSessionPage() {
           >
             {stream.command}
           </Typography>
-          <Typography variant="caption" color="text.secondary">
-            #{id} · {stream.lines.length.toLocaleString()} lines buffered
-          </Typography>
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Typography variant="caption" color="text.secondary">
+              #{id} · {stream.lines.length.toLocaleString()} lines buffered
+            </Typography>
+            <TagEditor
+              tags={summary?.tags}
+              suggestions={tagsIn(sessions)}
+              onChange={(tags) => setTags.mutate({ id, tags })}
+            />
+          </Stack>
         </Box>
 
         <StatusChip stream={stream} />
@@ -618,6 +634,17 @@ function StatusChip({ stream }: { stream: ReturnType<typeof useWatchStream> }) {
     case "failed":
       return (
         <Chip size="small" color="error" variant="outlined" label="failed" />
+      );
+    case "interrupted":
+      return (
+        <Tooltip title="The daemon restarted while this command was running. Its output up to then was kept.">
+          <Chip
+            size="small"
+            color="warning"
+            variant="outlined"
+            label="interrupted"
+          />
+        </Tooltip>
       );
     default:
       return null;

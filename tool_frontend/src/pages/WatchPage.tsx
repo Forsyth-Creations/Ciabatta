@@ -33,9 +33,11 @@ import { Link, useNavigate } from "@tanstack/react-router";
 
 import {
   useCloseSession,
+  useSetSessionTags,
   useStopSession,
   useWatchSessions,
 } from "../api/watch";
+import { hasAllTags, TagEditor, TagFilter, tagsIn } from "../components/Tags";
 import {
   ErrorNote,
   Loading,
@@ -78,7 +80,19 @@ function SessionList() {
   const { data: sessions, isLoading, error } = useWatchSessions();
   const stop = useStopSession();
   const close = useCloseSession();
+  const setTags = useSetSessionTags();
   const navigate = useNavigate();
+
+  // Narrow the list to sessions carrying every one of these tags.
+  const [tagFilter, setTagFilter] = useState<string[]>([]);
+  const knownTags = tagsIn(sessions);
+  const pick = (tag: string) =>
+    setTagFilter((now) =>
+      now.some((t) => t.toLowerCase() === tag.toLowerCase())
+        ? now
+        : [...now, tag],
+    );
+  const shown = (sessions ?? []).filter((s) => hasAllTags(s.tags, tagFilter));
 
   // Sessions ticked for triage, oldest pick first. A third tick drops the
   // oldest, so there's never a "you can only pick two" dead end.
@@ -138,8 +152,19 @@ function SessionList() {
                 Clear
               </Button>
             )}
+            <Box sx={{ flexGrow: 1 }} />
+            <TagFilter
+              value={tagFilter}
+              onChange={setTagFilter}
+              options={knownTags}
+            />
           </Stack>
-          {sessions.map((session) => (
+          {shown.length === 0 && (
+            <Typography variant="body2" color="text.secondary">
+              No session carries {tagFilter.length === 1 ? "that tag" : "all of those tags"}.
+            </Typography>
+          )}
+          {shown.map((session) => (
             <Card key={session.id}>
               <CardContent sx={{ py: 1.5, "&:last-child": { pb: 1.5 } }}>
                 <Stack direction="row" alignItems="center" spacing={2}>
@@ -157,6 +182,7 @@ function SessionList() {
                     color={session.running ? "success" : "default"}
                     variant="outlined"
                     label={session.running ? "running" : "finished"}
+                    sx={{ minWidth: 72 }}
                   />
 
                   <Box sx={{ flexGrow: 1, minWidth: 0 }}>
@@ -170,11 +196,21 @@ function SessionList() {
                     <CommandLink to={`/watch/${session.id}`}>
                       {session.command}
                     </CommandLink>
-                    <Typography variant="caption" color="text.secondary">
-                      #{session.id} · {session.lines.toLocaleString()} lines ·
-                      started{" "}
-                      {new Date(session.created_at).toLocaleTimeString()}
-                    </Typography>
+                    <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap" useFlexGap>
+                      <Typography variant="caption" color="text.secondary">
+                        #{session.id} · {session.lines.toLocaleString()} lines ·
+                        started{" "}
+                        {new Date(session.created_at).toLocaleString()}
+                      </Typography>
+                      <TagEditor
+                        tags={session.tags}
+                        suggestions={knownTags}
+                        onPick={pick}
+                        onChange={(tags) =>
+                          setTags.mutate({ id: session.id, tags })
+                        }
+                      />
+                    </Stack>
                   </Box>
 
                   {session.running && (

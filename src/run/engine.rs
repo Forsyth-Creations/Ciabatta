@@ -263,6 +263,7 @@ pub async fn execute(
                 let mut cache = if dry_run || ctl.authoritative {
                     None
                 } else {
+                    let _timing = crate::diagnostics::phase("open the cache");
                     let mut session = super::cached::Session::open(root, config);
                     if let Some(session) = session.as_mut() {
                         if force {
@@ -440,6 +441,7 @@ async fn run_graph(
         &main, workflow, config, root, env, dry_run, ctl, tx, cache, isolation, respawn,
     )
     .await;
+    let _timing = crate::diagnostics::phase("run the after actions");
     let cleaned = run_after(
         &after,
         outcome.is_ok(),
@@ -776,7 +778,11 @@ async fn run_dag(
                             step: step.name.clone(),
                         })
                         .await;
-                    let decided = session.before(step, step_env).await;
+                    let decided = {
+                        let _phase = crate::diagnostics::phase("decide what to reuse");
+                        let _step = crate::diagnostics::step(&step.name);
+                        session.before(step, step_env).await
+                    };
                     // Whatever was decided, the run view gets the details —
                     // that's what puts the cache icon on the node, and what
                     // the inspector reads when somebody asks why it missed.
@@ -942,6 +948,7 @@ async fn run_dag(
         }
 
         // ── wait for something to finish ────────────────────────────────────
+        let waiting = crate::diagnostics::phase("wait for steps to run");
         let wake = match respawn.as_deref_mut() {
             None => match futures::StreamExt::next(&mut in_flight).await {
                 Some(done) => Wake::Done(done),
@@ -993,6 +1000,7 @@ async fn run_dag(
                 }
             }
         };
+        drop(waiting);
         let (step, sandbox, took, outcome) = match wake {
             Wake::Done(done) => done,
             Wake::Stop => {
@@ -1001,6 +1009,9 @@ async fn run_dag(
             }
             Wake::Changed(changes) => {
                 announced_idle = false;
+                if let Some(session) = cache.as_deref_mut() {
+                    session.tree_changed();
+                }
                 for change in changes {
                     let reason = change.describe();
                     let origin = change.step.as_str();
@@ -1074,6 +1085,9 @@ async fn run_dag(
             }
         };
         kills.remove(step.name.as_str());
+        if let Some(session) = cache.as_deref_mut() {
+            session.tree_changed();
+        }
         let pending = pending_tokens.remove(step.name.as_str());
         let step_env = &env.env;
 
@@ -1134,7 +1148,9 @@ async fn run_dag(
                 state.insert(step.name.as_str(), StepState::Succeeded);
                 // Only a step that actually succeeded is worth keeping.
                 if let (Some(session), Some(token)) = (cache.as_deref_mut(), pending) {
+                    let timing = crate::diagnostics::phase("store what steps produced");
                     session.after(step, token, took.as_millis() as u64).await;
+                    drop(timing);
                     if let Some(report) = session.take_report() {
                         let _ = tx
                             .send(ProgressUpdate::StepCache {

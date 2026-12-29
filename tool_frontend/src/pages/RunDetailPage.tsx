@@ -108,6 +108,8 @@ import {
   StepLine,
   StepNodeBody,
   executionOrder,
+  foldParts,
+  phasesOf,
   layeredLayout,
   oneLine,
   routeKey,
@@ -225,9 +227,25 @@ interface Stacks {
   of: Map<string, string>;
   /** The step shown on top of each stack. */
   top: Map<string, string>;
+  /**
+   * The stacks that hold one workflow from several packages, all running in
+   * the same phase, and the workflow's name.
+   */
+  phases: Map<string, string>;
 }
 
-const NO_STACKS: Stacks = { members: new Map(), of: new Map(), top: new Map() };
+const NO_STACKS: Stacks = {
+  members: new Map(),
+  of: new Map(),
+  top: new Map(),
+  phases: new Map(),
+};
+
+/**
+ * More nodes than this, with each package already one, and the graph folds by
+ * phase until told otherwise: past here it no longer fits on a screen.
+ */
+const PHASE_FOLD_LIMIT = 20;
 
 /** Height of the strip across the top of a stacked node that opens its steps. */
 const STACK_HEADER = 18;
@@ -250,6 +268,10 @@ function nodeHeight(
   stacks: Stacks = NO_STACKS,
 ): number {
   const stack = stackKeyOf(id);
+  if (stack !== null && stacks.phases.has(stack)) {
+    // Its workflow, how it's going, and whose it is.
+    return stepNodeHeight(false, 1) + STACK_HEADER;
+  }
   if (stack !== null) {
     // As tall as the step on top, plus the strip that opens the others.
     return (
@@ -680,10 +702,22 @@ function WorkflowPanel({
   // The step each stack was last turned to, by stack key.
   const [chosen, setChosen] = useState<Record<string, string>>({});
 
+  // Fold the same workflow of several packages too. Until it's switched by
+  // hand, the size of the graph decides.
+  const [byPhaseChoice, setByPhase] = useState<boolean | null>(null);
+  const large = useMemo(() => {
+    const { of } = workflowStacks(workflow, {}, null, false);
+    const drawn = new Set(workflow.steps.map((s) => of.get(s.name) ?? s.name));
+    return drawn.size > PHASE_FOLD_LIMIT;
+  }, [workflow]);
+  const byPhase = stacked && (byPhaseChoice ?? large);
+
   const stacks = useMemo(
     () =>
-      stacked ? workflowStacks(workflow, chosen, selectedStep) : NO_STACKS,
-    [stacked, workflow, chosen, selectedStep],
+      stacked
+        ? workflowStacks(workflow, chosen, selectedStep, byPhase)
+        : NO_STACKS,
+    [stacked, workflow, chosen, selectedStep, byPhase],
   );
   const pickInStack = (stack: string, name: string) => {
     setChosen((current) => ({ ...current, [stack]: name }));
@@ -723,6 +757,13 @@ function WorkflowPanel({
   const clickNode = (clicked: string) => {
     // A stack stands for the step on top of it.
     const stack = stackKeyOf(clicked);
+    // One that stands for a whole phase has no one step to open: it lights
+    // what all of it waits for, and its list picks a package.
+    if (stack !== null && stacks.phases.has(stack)) {
+      setFocused(focused === clicked ? null : clicked);
+      onSelectStep(null);
+      return;
+    }
     const id = stack === null ? clicked : (stacks.top.get(stack) ?? clicked);
     const again = focused === id;
     setFocused(again ? null : id);
@@ -859,7 +900,22 @@ function WorkflowPanel({
                       label="Stack"
                       hint="Draw each workflow file with several steps as one node, its steps stacked like cards. The strip across the top of the stack opens a list to choose the step shown. Off draws every step on its own."
                       checked={stacked}
-                      onChange={setStacked}
+                      onChange={(checked) => {
+                        setStacked(checked);
+                        if (!checked && focused?.startsWith("stack::"))
+                          setFocused(null);
+                      }}
+                    />
+                    <GraphToggle
+                      label="Fold phases"
+                      hint="Draw the same workflow of several packages as one node when they run in the same phase: every build that can start together is one build. Pick a package from the node's list to draw it on its own. On by itself for a large graph; needs Stack."
+                      checked={byPhase}
+                      onChange={(checked) => {
+                        setByPhase(checked);
+                        if (checked) setStacked(true);
+                        else if (focused?.startsWith("stack::"))
+                          setFocused(null);
+                      }}
                     />
                     <GraphToggle
                       label="Order"
@@ -880,7 +936,7 @@ function WorkflowPanel({
                   fitKey={
                     `${showEnv ? "env" : ""}${grouped ? "+grouped" : ""}${showFiles ? "+files" : ""}${
                       stacked ? "+stacked" : ""
-                    }${inspect ? "+inspect" : ""}` || "steps-only"
+                    }${byPhase ? "+phases" : ""}${inspect ? "+inspect" : ""}` || "steps-only"
                   }
                   onNodeClick={(_, node) => clickNode(node.id)}
                   onPaneClick={() => setFocused(null)}
@@ -2372,8 +2428,12 @@ function buildFlow(
   // about which steps share a node.
   const groups = inputGroups(workflow);
 
+  // A folded phase that is focused stands for everything in it. One that has
+  // since gone — a step was picked out of it — focuses nothing.
+  const phase = focused === null ? null : stackKeyOf(focused);
+  const phaseSteps = phase === null ? null : stacks.members.get(phase);
   const stepFocus: Focus =
-    focused === null
+    focused === null || (phase !== null && !phaseSteps)
       ? NO_FOCUS
       : (() => {
           // A dependency node lights what it feeds; a step lights what feeds
@@ -2382,7 +2442,11 @@ function buildFlow(
           // "what does this wait for?" of a step.
           const reached = isDependencyNode(focused)
             ? litSteps(workflow, focused, groups)
-            : dependencyClosure(workflow, focused);
+            : new Set(
+                (phaseSteps ?? [focused]).flatMap((step) => [
+                  ...dependencyClosure(workflow, step),
+                ]),
+              );
           return {
             id: focused,
             lit: (id: string) => id === focused || reached.has(id),
@@ -2581,6 +2645,11 @@ function buildFlow(
       // is its workflow file, so it lines up as one.
       align: (id) => {
         const step = byName.get(membersOf(id)[0]);
+        const stack = stackKeyOf(id);
+        if (stack !== null && stacks.phases.has(stack))
+          return step?.wave_group
+            ? { group: step.wave_group, unit: id }
+            : undefined;
         const unit = step?.cache_id?.slice(0, step.cache_id.lastIndexOf(":"));
         return step?.wave_group && unit
           ? { group: step.wave_group, unit }
@@ -2747,6 +2816,10 @@ function buildFlow(
  * Nothing is stacked when the graph is a single workflow file — the stack
  * would be the whole graph, one node with everything behind a menu.
  *
+ * `byPhase` folds further, for a graph too large to read even so: the same
+ * workflow of several packages, running in the same phase, is one node too —
+ * the twenty packages that can be linted at once are one `lint`.
+ *
  * On top: the step that's been picked (`selected`, then the last choice made
  * from the stack's own list), else the one worth looking at — running, then
  * failed, then the first still to run, then the last.
@@ -2755,21 +2828,59 @@ function workflowStacks(
   workflow: WorkflowView,
   chosen: Record<string, string>,
   selected: string | null,
+  byPhase: boolean,
 ): Stacks {
-  const files = new Map<string, StepView[]>();
-  for (const step of workflow.steps) {
-    if (step.recover || step.background) continue;
+  const fileOf = (step: StepView): string | undefined => {
+    if (step.recover || step.background) return undefined;
     // A Bazel target named as a dependency (its node is named for its label)
     // belongs to no workflow file; a `bazel:` step written in one does.
-    if (step.bazel && step.name === step.bazel) continue;
-    const key = step.workspace ?? "";
-    files.set(key, [...(files.get(key) ?? []), step]);
-  }
-  if (files.size < 2) return NO_STACKS;
+    if (step.bazel && step.name === step.bazel) return undefined;
+    return step.workspace ?? "";
+  };
+  const distinct = new Set(workflow.steps.map(fileOf));
+  distinct.delete(undefined);
+  if (distinct.size < 2) return NO_STACKS;
 
-  const stacks: Stacks = { members: new Map(), of: new Map(), top: new Map() };
-  for (const [key, steps] of files) {
-    if (steps.length < 2) continue;
+  const byName = new Map(workflow.steps.map((s) => [s.name, s]));
+  const needs = new Map<string, string[]>();
+  for (const edge of workflow.edges) {
+    if (edge.kind === "needs")
+      needs.set(edge.to, [...(needs.get(edge.to) ?? []), edge.from]);
+  }
+  // By phase, a package's `lint` and its `build` fold with other packages'
+  // rather than with each other.
+  const groupOf = (step: StepView) => {
+    const file = fileOf(step);
+    if (file === undefined || !byPhase) return file;
+    return `${file}:${workflowOf(step, workflow.name)}`;
+  };
+  // A file whose steps run both before and after another's is several stacks:
+  // as one, it would wait for that other file and be waited for by it.
+  const parts = foldParts(
+    workflow.steps.map((step) => ({
+      name: step.name,
+      group: groupOf(step),
+      needs: needs.get(step.name) ?? [],
+    })),
+  );
+  const files = new Map<string, StepView[]>();
+  const keyOf = new Map<string, string>();
+  for (const step of workflow.steps) {
+    const group = groupOf(step);
+    if (group === undefined) continue;
+    const part = parts.get(step.name) ?? 0;
+    const key = part === 0 ? group : `${group}#${part + 1}`;
+    files.set(key, [...(files.get(key) ?? []), step]);
+    keyOf.set(step.name, key);
+  }
+
+  const stacks: Stacks = {
+    members: new Map(),
+    of: new Map(),
+    top: new Map(),
+    phases: new Map(),
+  };
+  const stack = (key: string, steps: StepView[]) => {
     const names = steps.map((s) => s.name);
     stacks.members.set(key, names);
     for (const name of names) stacks.of.set(name, key);
@@ -2782,8 +2893,55 @@ function workflowStacks(
       steps.find((s) => s.status === "pending")?.name ??
       names[names.length - 1];
     stacks.top.set(key, top);
+  };
+
+  if (byPhase) {
+    const unitOf = (name: string) => keyOf.get(name) ?? name;
+    const phase = phasesOf(
+      [...new Set(workflow.steps.map((s) => unitOf(s.name)))],
+      workflow.edges
+        .filter((e) => e.kind === "needs")
+        .map((e) => ({ source: unitOf(e.from), target: unitOf(e.to) }))
+        .filter((e) => e.source !== e.target),
+    );
+    const alike = new Map<string, { workflow: string; units: string[] }>();
+    for (const [unit, steps] of files) {
+      // The one being looked at keeps a node of its own, so its wires are its
+      // own too rather than those of everything beside it.
+      if (steps.some((s) => s.name === selected)) continue;
+      const name = workflowOf(steps[0], workflow.name);
+      const key = `${name}@${phase.get(unit)}${
+        steps[0].wave_group ? `~${steps[0].wave_group}` : ""
+      }`;
+      const group = alike.get(key) ?? { workflow: name, units: [] };
+      group.units.push(unit);
+      alike.set(key, group);
+    }
+    for (const [key, group] of alike) {
+      if (group.units.length < 2) continue;
+      stack(
+        key,
+        group.units.flatMap((unit) => files.get(unit)!),
+      );
+      stacks.phases.set(key, group.workflow);
+      for (const unit of group.units) files.delete(unit);
+    }
+  }
+  for (const [key, steps] of files) {
+    if (steps.length > 1) stack(key, steps.map((s) => byName.get(s.name)!));
   }
   return stacks;
+}
+
+/**
+ * The workflow a step was written in: `build` for `ui:build:bundle`. A step
+ * that doesn't say is the run's own.
+ */
+function workflowOf(step: StepView, run: string): string {
+  const unit = step.cache_id?.slice(0, step.cache_id.lastIndexOf(":"));
+  if (!unit) return run;
+  const prefix = `${step.workspace}:`;
+  return unit.startsWith(prefix) ? unit.slice(prefix.length) : unit;
 }
 
 /**
@@ -2801,6 +2959,23 @@ function stackStatus(steps: StepView[], top: StepView): StepStatus {
     if (steps.some((s) => s.status === status)) return status;
   }
   return top.status;
+}
+
+/** How a folded phase is going, in a line: `1 failed · 11 from cache`. */
+function tally(steps: StepView[]): string {
+  const counts = new Map<string, number>();
+  for (const step of steps) {
+    const word = wasReused(step.cache)
+      ? "from cache"
+      : statusLabel(step.status).toLowerCase();
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+  }
+  const rank = (word: string) =>
+    ["failed", "running"].includes(word) ? 0 : 1;
+  return [...counts]
+    .sort(([a], [b]) => rank(a) - rank(b))
+    .map(([word, count]) => `${count} ${word}`)
+    .join(" · ");
 }
 
 /**
@@ -2878,6 +3053,7 @@ function nodeData(
           top={top}
           order={showOrder ? (sequence.get(top.name) ?? null) : null}
           inspect={inspect}
+          phase={view.stacks.phases.get(stack) ?? null}
           onPick={(name) => view.onPick(stack, name)}
         />
       ),
@@ -3281,17 +3457,32 @@ function StackNodeLabel({
   top,
   order,
   inspect,
+  phase,
   onPick,
 }: {
   steps: StepView[];
   top: StepView;
   order: number | null;
   inspect: boolean;
+  /** The workflow, when this is several packages' steps of the same phase. */
+  phase: string | null;
   onPick: (name: string) => void;
 }) {
   const [anchor, setAnchor] = useState<HTMLElement | null>(null);
   const stop = (event: React.SyntheticEvent) => event.stopPropagation();
   const index = steps.findIndex((s) => s.name === top.name);
+  const packages = [...new Set(steps.map((s) => s.workspace ?? s.name))];
+  // What went wrong or is going on first: in a list of sixty, that is what
+  // it was opened to find.
+  const urgent = ["failed", "running", "processing", "restoring"];
+  const listed =
+    phase === null
+      ? steps
+      : [...steps].sort(
+          (a, b) =>
+            Number(urgent.includes(b.status)) -
+            Number(urgent.includes(a.status)),
+        );
   return (
     <Box
       sx={{
@@ -3305,7 +3496,11 @@ function StackNodeLabel({
         component="button"
         type="button"
         className="nodrag nopan"
-        title="Choose the step shown on top of this workflow file"
+        title={
+          phase === null
+            ? "Choose the step shown on top of this workflow file"
+            : "Choose a package to draw on its own"
+        }
         onClick={(event: React.MouseEvent<HTMLElement>) => {
           stop(event);
           setAnchor(event.currentTarget);
@@ -3330,7 +3525,9 @@ function StackNodeLabel({
       >
         <LayersIcon sx={{ fontSize: 12 }} />
         <Box component="span" sx={{ fontWeight: 600 }}>
-          step {index + 1} of {steps.length}
+          {phase === null
+            ? `step ${index + 1} of ${steps.length}`
+            : `${packages.length} packages`}
         </Box>
         <ArrowDropDownIcon sx={{ fontSize: 16, ml: "auto" }} />
       </Box>
@@ -3344,7 +3541,16 @@ function StackNodeLabel({
           position: "relative",
         }}
       >
-        <NodeLabel step={top} order={order} inspect={inspect} />
+        {phase === null ? (
+          <NodeLabel step={top} order={order} inspect={inspect} />
+        ) : (
+          <StepNodeBody
+            name={phase}
+            status={stackStatus(steps, top)}
+            detail={tally(steps)}
+            extra={<StepLine>{packages.join(", ")}</StepLine>}
+          />
+        )}
       </Box>
       <Menu
         anchorEl={anchor}
@@ -3352,15 +3558,17 @@ function StackNodeLabel({
         onClose={() => setAnchor(null)}
         onClick={stop}
         onMouseDown={stop}
+        slotProps={{ paper: { sx: { maxHeight: 420 } } }}
       >
         <ListSubheader sx={{ lineHeight: "32px" }}>
-          {top.workspace ? `${top.workspace} · ` : ""}
-          {steps.length} steps, in order
+          {phase !== null
+            ? `${phase} · ${packages.length} packages, all in the same phase`
+            : `${top.workspace ? `${top.workspace} · ` : ""}${steps.length} steps, in order`}
         </ListSubheader>
-        {steps.map((step, i) => (
+        {listed.map((step, i) => (
           <MenuItem
             key={step.name}
-            selected={step.name === top.name}
+            selected={phase === null && step.name === top.name}
             dense
             onClick={() => {
               setAnchor(null);

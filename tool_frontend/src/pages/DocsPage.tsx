@@ -657,6 +657,10 @@ const COMMANDS: CommandGroup[] = [
             "Print plain progress, whatever CIABATTA_VIZ says. Same as --viz terminal.",
           ],
           [
+            "--diagnostics",
+            "Once the run is over, say where the time went: compiling the graph, deciding what to reuse, waiting on steps, storing results.",
+          ],
+          [
             "--authoritative",
             "Run each step against only the files it declared — the way to find an incomplete inputs list.",
           ],
@@ -2389,6 +2393,13 @@ required_env: [API_URL, DEPLOY_TOKEN] # must be set, or the run won't start`}</P
           stack (<C>step 2 of 3 ▾</C>) opens the list of its steps; picking one
           puts it on top and opens its logs. The stack&apos;s border shows the
           worst status inside it, so a failed step underneath is never hidden.
+        </P>
+        <P>
+          <strong>Fold phases</strong>, in the same menu, goes further: packages
+          running the same workflow in the same phase become one node (
+          <C>build</C>, <C>7 packages</C>), with a count of how they are going.
+          Pick a package from the node&apos;s list to draw it on its own. It
+          turns itself on once a graph has more than 20 nodes.
         </P>
         <P>
           Both lists key the cache. <C>required_env</C> values go in as a

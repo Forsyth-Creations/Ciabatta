@@ -361,6 +361,7 @@ pub fn resolve_with(
     spec: &CargoSpec,
     values: &BTreeMap<String, String>,
 ) -> Result<Resolved> {
+    let _timing = crate::diagnostics::detail("resolve cargo's path dependencies");
     // Read first, so a mistyped profile is reported even for a spec that
     // asks for no artifacts.
     let profile = spec.resolve_profile(values)?;

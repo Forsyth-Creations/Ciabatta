@@ -22,7 +22,13 @@ import {
 import type { Edge, Node, NodeMouseHandler } from "@xyflow/react";
 
 import { GraphCanvas } from "./GraphCanvas";
-import { ROUTED_EDGE, layeredLayout, routeKey, type Placement } from "./layout";
+import {
+  ROUTED_EDGE,
+  foldParts,
+  layeredLayout,
+  routeKey,
+  type Placement,
+} from "./layout";
 import { StatusIcon, statusColour } from "./StatusIcon";
 import {
   STEP_LAYOUT,
@@ -100,20 +106,34 @@ interface Folded {
  * the daemon's run page. Recovery and background steps stay nodes of their
  * own: one is a branch a failure jumps to, the other gates nothing, and
  * folding either would hide the wire that says so. Nothing folds when the
- * graph is one workflow file: the stack would be the whole graph.
+ * graph is one workflow file: the stack would be the whole graph. A file whose
+ * steps run both before and after another's becomes several stacks — see
+ * `foldParts`.
  *
  * On top: the highlighted step, else the one last picked from the stack's
  * list, else the one worth looking at — running, failed, not yet run — else
  * the last.
  */
 function fold(steps: GraphStep[], picked: Record<string, string>): Folded {
+  const groupOf = (s: GraphStep) =>
+    s.recover || s.background || !s.group ? undefined : s.group;
+  const folded: Folded = { members: new Map(), of: new Map(), top: new Map() };
+  if (new Set(steps.map(groupOf).filter(Boolean)).size < 2) return folded;
+  const parts = foldParts(
+    steps.map((s) => ({
+      name: s.name,
+      group: groupOf(s),
+      needs: s.needs ?? [],
+    })),
+  );
   const files = new Map<string, GraphStep[]>();
   for (const s of steps) {
-    if (s.recover || s.background || !s.group) continue;
-    files.set(s.group, [...(files.get(s.group) ?? []), s]);
+    const group = groupOf(s);
+    if (!group) continue;
+    const part = parts.get(s.name) ?? 0;
+    const key = part === 0 ? group : `${group}#${part + 1}`;
+    files.set(key, [...(files.get(key) ?? []), s]);
   }
-  const folded: Folded = { members: new Map(), of: new Map(), top: new Map() };
-  if (files.size < 2) return folded;
   for (const [group, members] of files) {
     if (members.length < 2) continue;
     folded.members.set(group, members);

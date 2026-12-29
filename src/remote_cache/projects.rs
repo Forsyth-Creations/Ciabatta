@@ -69,7 +69,7 @@ impl Counters {
     /// timestamp baked into a build — rather than that nothing is reusable.
     pub fn hit_rate(&self) -> Option<f64> {
         let total = self.hits + self.misses;
-        (total > 0).then(|| self.hits as f64 * 100.0 / total as f64)
+        (total > 0).then_some(self.hits as f64 * 100.0 / total as f64)
     }
 }
 

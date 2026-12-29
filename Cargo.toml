@@ -1,6 +1,6 @@
 [package]
 name = "ciabatta"
-version = "0.12.1"
+version = "0.12.2"
 edition = "2024"
 description = "A command line tool for publishing artifacts to various registries"
 license = "MIT"
@@ -91,6 +91,8 @@ rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"]
 mdns-sd = "0.21.7"
 prost = "0.14.6"
 pbjson = "0.9.0"
+# "Download all" on the remote cache's Releases page. Deflate only, in Rust.
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Killing a timed-out or abandoned step means killing its whole process group:
 # `sh -c "…"` forks rather than execs, so signalling the shell alone orphans

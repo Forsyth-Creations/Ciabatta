@@ -312,6 +312,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/projects/{id}/builds/{build}", get(get_build))
         .route("/api/builds", get(build_feed))
         .route("/api/projects/{id}/releases", get(list_releases))
+        .route("/api/projects/{id}/releases/{key}", get(get_release_files))
+        .route(
+            "/api/projects/{id}/releases/{key}/archive",
+            get(get_release_archive),
+        )
         .route("/api/releases", get(all_releases))
         .route("/api/projects/{id}/cache", get(list_entries))
         .route("/api/projects/{id}/cache/touch", post(touch_entries))
@@ -1232,6 +1237,13 @@ async fn all_releases(
         .filter_map(|entry| {
             let info = crate::run::release::ReleaseInfo::of(entry)?;
             let mut value = serde_json::to_value(&info).ok()?;
+            // What the release is opened by, and its files downloaded under.
+            value["key"] = json!(
+                entry
+                    .key
+                    .strip_prefix(&scoped_key(&entry.workspace, ""))
+                    .unwrap_or(&entry.key)
+            );
             value["project"] = json!(entry.workspace);
             value["project_name"] = json!(names.get(&entry.workspace).cloned().unwrap_or_default());
             Some(value)
@@ -1239,6 +1251,128 @@ async fn all_releases(
         .collect();
     releases.sort_by(|a, b| b["created_at"].as_str().cmp(&a["created_at"].as_str()));
     Ok(Json(json!({ "releases": releases })))
+}
+
+/// One release with the files in it, for the page to list and download.
+///
+/// Separate from the listing, which would otherwise carry every file of every
+/// version ever published. The files themselves come from the same `artifact`
+/// route a pull uses.
+async fn get_release_files(
+    State(state): State<AppState>,
+    headers: header::HeaderMap,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    state.identify(&headers)?;
+    let (entry, info) = find_release(&state, &id, &key)?;
+    Ok(Json(json!({ "release": info, "artifacts": entry.outputs })))
+}
+
+/// The release stored under a key, or a 404 — for an ordinary cache entry too.
+fn find_release(
+    state: &AppState,
+    id: &str,
+    key: &str,
+) -> ApiResult<(Entry, crate::run::release::ReleaseInfo)> {
+    require_project(state, id)?;
+    state
+        .store
+        .get(&scoped_key(id, key))?
+        .and_then(|e| {
+            let info = crate::run::release::ReleaseInfo::of(&e)?;
+            Some((e, info))
+        })
+        .ok_or_else(|| ApiError::not_found(format!("No release under {key}")))
+}
+
+/// Every file of a release as one zip, at the paths it was published with.
+///
+/// Streamed as it's compressed: a release can be gigabytes, and neither memory
+/// nor a temporary file should have to hold it.
+async fn get_release_archive(
+    State(state): State<AppState>,
+    headers: header::HeaderMap,
+    Path((id, key)): Path<(String, String)>,
+) -> ApiResult<impl IntoResponse> {
+    state.identify(&headers)?;
+    let (entry, info) = find_release(&state, &id, &key)?;
+    // Checked first, while there's still a status code to say it with.
+    if !state.store.has_artifacts(&entry.key)? {
+        return Err(ApiError::not_found(format!(
+            "Some files of {}@{} are missing from this cache",
+            info.name, info.version
+        )));
+    }
+
+    let dir = state.store.artifact_dir(&entry.key);
+    let (tx, rx) = tokio::sync::mpsc::channel::<std::io::Result<Bytes>>(8);
+    tokio::task::spawn_blocking(move || {
+        let sink = std::io::BufWriter::with_capacity(64 * 1024, ChannelWriter(tx.clone()));
+        if let Err(e) = write_zip(sink, &dir, &entry.outputs) {
+            // An error ends the response short, so the client sees a failed
+            // download rather than a zip that's quietly missing files. When
+            // it's the client that left, nobody is listening, and that's fine.
+            let _ = tx.blocking_send(Err(std::io::Error::other(e)));
+        }
+    });
+
+    // Names and versions are free text (`packages/api`); a header and a file
+    // name are not.
+    let name: String = format!("{}-{}", info.name, info.version)
+        .chars()
+        .map(|c| match c {
+            c if c.is_ascii_alphanumeric() || "._-".contains(c) => c,
+            _ => '-',
+        })
+        .collect();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/zip".to_string()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}.zip\""),
+            ),
+        ],
+        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+    ))
+}
+
+/// Hands what's written to it to a response body, blocking while the client
+/// catches up. For a blocking thread only.
+struct ChannelWriter(tokio::sync::mpsc::Sender<std::io::Result<Bytes>>);
+
+impl std::io::Write for ChannelWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .blocking_send(Ok(Bytes::copy_from_slice(buf)))
+            .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Zip `files`, found under `dir`, into `sink`.
+fn write_zip(
+    sink: impl std::io::Write,
+    dir: &std::path::Path,
+    files: &[crate::cache::FileHash],
+) -> anyhow::Result<()> {
+    let mut zip = zip::ZipWriter::new_stream(sink);
+    for file in files {
+        // Fast over small, but not 1: that grows already-compressed files by 5%.
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated)
+            .compression_level(Some(2))
+            .large_file(file.size >= u32::MAX as u64);
+        zip.start_file(file.path.as_str(), options)?;
+        let mut source = std::fs::File::open(dir.join(&file.path))
+            .with_context(|| format!("Failed to open {}", file.path))?;
+        std::io::copy(&mut source, &mut zip)?;
+    }
+    std::io::Write::flush(&mut zip.finish()?)?;
+    Ok(())
 }
 
 /// What every checkout of this project has run.
@@ -2063,6 +2197,117 @@ mod tests {
         // The page is served at /builds as well as /.
         let page = router(state.clone()).oneshot(get("/builds")).await.unwrap();
         assert_eq!(page.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Releases page's path: the feed names a key, the key opens onto the
+    /// files, and each file downloads. An ordinary cache entry isn't a release.
+    #[tokio::test]
+    async fn a_release_opens_onto_its_files_and_each_downloads() {
+        let dir = scratch("release_files");
+        let state = open_state(&dir);
+        let project = json(
+            router(state.clone())
+                .oneshot(post("/api/projects", r#"{"name":"monorepo"}"#))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let id = project["id"].as_str().unwrap().to_string();
+
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("dist")).unwrap();
+        std::fs::write(work.join("dist/app"), b"the app").unwrap();
+        std::fs::write(work.join("dist/notes.txt"), b"notes").unwrap();
+        let outputs = crate::cache::hash_matching(&work, &["dist/**".into()], &[]).unwrap();
+        for (key, target) in [("aa11", "release:api"), ("bb22", "build")] {
+            let env = [("CIABATTA_RELEASE".to_string(), "v1.0.0".to_string())];
+            let build = crate::cache::store::Build {
+                target: target.into(),
+                workspace: id.clone(),
+                inputs: vec![],
+                outputs: outputs.clone(),
+                env: env.into(),
+                upstream: Default::default(),
+                duration_ms: 0,
+            };
+            state
+                .store
+                .put(&scoped_key(&id, key), &work, build)
+                .unwrap();
+        }
+
+        let feed = json(
+            router(state.clone())
+                .oneshot(get("/api/releases"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(feed["releases"].as_array().unwrap().len(), 1);
+        assert_eq!(feed["releases"][0]["key"], "aa11");
+        assert_eq!(feed["releases"][0]["project_name"], "monorepo");
+
+        let opened = json(
+            router(state.clone())
+                .oneshot(get(&format!("/api/projects/{id}/releases/aa11")))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(opened["release"]["version"], "v1.0.0");
+        let artifacts = opened["artifacts"].as_array().unwrap();
+        assert_eq!(artifacts.len(), 2);
+        for artifact in artifacts {
+            let path = artifact["path"].as_str().unwrap();
+            let response = router(state.clone())
+                .oneshot(get(&format!(
+                    "/api/projects/{id}/cache/aa11/artifact?path={path}"
+                )))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(artifact["sha256"], crate::cache::hash_bytes(&bytes));
+        }
+
+        // All of them at once, as a zip with the same paths and bytes.
+        let archive = || get(&format!("/api/projects/{id}/releases/aa11/archive"));
+        let response = router(state.clone()).oneshot(archive()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_DISPOSITION],
+            "attachment; filename=\"api-v1.0.0.zip\""
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        assert_eq!(zip.len(), 2);
+        for file in &outputs {
+            let mut unpacked = Vec::new();
+            let mut member = zip.by_name(&file.path).unwrap();
+            std::io::Read::read_to_end(&mut member, &mut unpacked).unwrap();
+            assert_eq!(file.sha256, crate::cache::hash_bytes(&unpacked));
+        }
+
+        for key in ["bb22", "nope"] {
+            for tail in ["", "/archive"] {
+                let response = router(state.clone())
+                    .oneshot(get(&format!("/api/projects/{id}/releases/{key}{tail}")))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NOT_FOUND, "{key}{tail}");
+            }
+        }
+
+        // A release with a file gone says so, rather than zipping the rest.
+        let gone = state.store.artifact_dir(&scoped_key(&id, "aa11"));
+        std::fs::remove_file(gone.join("dist/app")).unwrap();
+        let response = router(state.clone()).oneshot(archive()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

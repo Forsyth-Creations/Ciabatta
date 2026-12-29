@@ -2395,6 +2395,13 @@ required_env: [API_URL, DEPLOY_TOKEN] # must be set, or the run won't start`}</P
           worst status inside it, so a failed step underneath is never hidden.
         </P>
         <P>
+          <strong>Fold phases</strong>, in the same menu, goes further: packages
+          running the same workflow in the same phase become one node (
+          <C>build</C>, <C>7 packages</C>), with a count of how they are going.
+          Pick a package from the node&apos;s list to draw it on its own. It
+          turns itself on once a graph has more than 20 nodes.
+        </P>
+        <P>
           Both lists key the cache. <C>required_env</C> values go in as a
           SHA-256 digest — that is where tokens get declared, and cache
           manifests are shared through the remote cache — so a new token still

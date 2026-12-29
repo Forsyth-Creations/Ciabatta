@@ -299,7 +299,10 @@ export function layeredLayout(
   const parked = ids.filter(isBottom);
 
   const previous = options.previous;
-  const ranked = edges.filter((edge) => edge.rank !== false);
+  const ranked = withoutLoops(
+    layered,
+    edges.filter((edge) => edge.rank !== false),
+  );
   const depth = computeDepths(
     layered,
     ranked,
@@ -1073,12 +1076,126 @@ export function executionOrder(
 }
 
 /**
+ * `edges` without the ones that close a loop, so that depth means something.
+ *
+ * Followed from the nodes that wait for nothing, then in declaration order, an
+ * edge back to a node still being followed is what closes a loop. It's still
+ * drawn, as a wire running backwards; it just doesn't say which column comes
+ * first. An acyclic graph keeps every edge.
+ */
+function withoutLoops<T extends { source: string; target: string }>(
+  ids: string[],
+  edges: T[],
+): T[] {
+  const out = new Map<string, T[]>(ids.map((id) => [id, []]));
+  const waits = new Set<string>();
+  for (const edge of edges) {
+    if (!out.has(edge.source) || !out.has(edge.target)) continue;
+    out.get(edge.source)!.push(edge);
+    waits.add(edge.target);
+  }
+
+  const closing = new Set<T>();
+  const state = new Map<string, "open" | "done">();
+  const roots = [
+    ...ids.filter((id) => !waits.has(id)),
+    ...ids.filter((id) => waits.has(id)),
+  ];
+  for (const root of roots) {
+    if (state.has(root)) continue;
+    state.set(root, "open");
+    // By hand rather than by recursion: a chain can be thousands long.
+    const path = [{ id: root, next: 0 }];
+    while (path.length > 0) {
+      const at = path[path.length - 1];
+      const edge = out.get(at.id)![at.next++];
+      if (!edge) {
+        state.set(at.id, "done");
+        path.pop();
+      } else if (state.get(edge.target) === "open") {
+        closing.add(edge);
+      } else if (!state.has(edge.target)) {
+        state.set(edge.target, "open");
+        path.push({ id: edge.target, next: 0 });
+      }
+    }
+  }
+  return closing.size === 0 ? edges : edges.filter((e) => !closing.has(e));
+}
+
+/**
+ * The phase each node runs in: how many nodes the longest chain before it has.
+ * Two nodes of one phase never wait for each other, so folding them into one
+ * node can't put a loop in the graph.
+ */
+export function phasesOf(
+  ids: string[],
+  edges: { source: string; target: string }[],
+): Map<string, number> {
+  return computeDepths(ids, withoutLoops(ids, edges));
+}
+
+/**
+ * Which part of its group each step belongs to, for folding a group into one
+ * node: `0` for most, one more each time the run leaves the group and comes
+ * back to it.
+ *
+ * Folded whole, a group that runs both before and after another one — a root
+ * that installs first and reports last — waits for that other one *and* is
+ * waited for by it. That is a loop the run doesn't have, and no left-to-right
+ * order can draw it. Two groups can still interleave without either coming
+ * back to itself, so the layout has to cope with a loop all the same.
+ */
+export function foldParts(
+  steps: { name: string; group: string | undefined; needs: string[] }[],
+): Map<string, number> {
+  const byName = new Map(steps.map((s) => [s.name, s]));
+  const edges = withoutLoops(
+    steps.map((s) => s.name),
+    steps.flatMap((s) =>
+      s.needs.map((need) => ({ source: need, target: s.name })),
+    ),
+  );
+  const needs = new Map<string, string[]>();
+  for (const { source, target } of edges)
+    needs.set(target, [...(needs.get(target) ?? []), source]);
+  const depth = phasesOf([...byName.keys()], edges);
+  const ordered = [...steps].sort(
+    (a, b) => depth.get(a.name)! - depth.get(b.name)!,
+  );
+
+  // Per step, each group behind it and the part of that group reached last.
+  const behind = new Map<string, Map<string, number>>();
+  const parts = new Map<string, number>();
+  for (const step of ordered) {
+    const reached = new Map<string, number>();
+    let part = 0;
+    for (const need of needs.get(step.name) ?? []) {
+      for (const [group, at] of behind.get(need)!) {
+        reached.set(group, Math.max(reached.get(group) ?? 0, at));
+        if (group !== step.group) continue;
+        const inside = byName.get(need)!.group === group;
+        part = Math.max(part, inside ? at : at + 1);
+      }
+    }
+    if (step.group !== undefined) {
+      reached.set(step.group, part);
+      parts.set(step.name, part);
+    }
+    behind.set(step.name, reached);
+  }
+  return parts;
+}
+
+/**
  * Longest-path depth for each node.
  *
  * Iterative relaxation rather than a topological sort, because these graphs
  * aren't guaranteed acyclic — a malformed workflow or a dependency cycle should
- * still render something rather than throw. The pass count bounds the work if a
- * cycle is present.
+ * still render something rather than throw. `layeredLayout` takes loops out
+ * first ({@link withoutLoops}): each pass moves a loop's nodes one lap further
+ * right, so a big graph would put them hundreds of columns from the rest. The
+ * pass count bounds the work for callers that don't.
  */
 function computeDepths(
   ids: string[],

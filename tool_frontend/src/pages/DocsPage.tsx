@@ -5093,8 +5093,17 @@ steps:
               <C>ciabatta releases list</C>,{" "}
               <C>ciabatta releases push v1.4.2 --file &apos;dist/**&apos;</C>{" "}
               and <C>ciabatta releases pull v1.4.2 --into ./out</C> do the same
-              by hand. The remote cache&apos;s page lists every release under{" "}
-              <strong>Releases</strong>.
+              by hand.
+            </>,
+            <>
+              <strong>In the browser</strong>, the remote cache&apos;s{" "}
+              <strong>Releases</strong> page groups releases by project, with a
+              project picker and a search. Click a release to see its files;
+              each has its own download button, and{" "}
+              <strong>Download all</strong> takes the whole release as a zip, so
+              nobody needs a checkout to fetch one. Each project&apos;s versions are
+              paged, newest first. <C>/releases?project=api</C> links straight to a
+              project, by name or id.
             </>,
           ]}
         />

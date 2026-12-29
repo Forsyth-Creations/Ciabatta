@@ -1745,6 +1745,138 @@ pub fn parse_env_flags(
     Ok(map)
 }
 
+#[derive(Subcommand, Debug)]
+pub enum PythonCommand {
+    /// Write the library as a wheel (`ciabatta_py-<version>-py3-none-any.whl`,
+    /// the `ciabatta-py` distribution), to install with pip yourself or
+    /// publish to a package index.
+    Wheel {
+        /// The directory to write it into.
+        #[arg(short, long, value_name = "DIR", default_value = ".")]
+        out: std::path::PathBuf,
+    },
+    /// pip-install the library into a Python: `<python> -m pip install` of
+    /// the wheel. Anything after `--` goes to pip (`-- --user`).
+    Install {
+        /// The interpreter to install into — `python3.12`, a virtualenv's
+        /// `bin/python`, `py -3.9`'s path on Windows. Defaults to `python3`
+        /// (`python` on Windows).
+        #[arg(long, value_name = "PYTHON")]
+        python: Option<String>,
+        /// Extra arguments for pip.
+        #[arg(last = true, value_name = "PIP_ARGS")]
+        pip_args: Vec<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ExecutorCommand {
+    /// Run workflows for other machines.
+    ///
+    /// Advertises this machine on the local network (mDNS) and prints its
+    /// address and a pairing code. Add it on the remote cache's Executors page
+    /// — it's listed there when the cache is on the same network — or enter
+    /// the address and code by hand. Once paired it takes jobs from that cache
+    /// one at a time: clones the repository at the job's commit, runs the
+    /// workflow, streams the log back, and returns the steps' declared
+    /// outputs. The pairing is remembered across restarts.
+    Start {
+        /// What the executor is called on the cache (and what --offload-to
+        /// names). Defaults to the host name.
+        #[arg(long)]
+        name: Option<String>,
+
+        /// The port to listen on for pairing.
+        #[arg(long, default_value_t = crate::oven::DEFAULT_PORT)]
+        port: u16,
+
+        /// Where the executor keeps its identity and pairing. Defaults to
+        /// ~/.ciabatta/oven. A second executor on the same machine needs its
+        /// own — it is a different executor, with a pairing of its own.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<std::path::PathBuf>,
+
+        /// Where repositories and job checkouts go. Defaults to <dir>/work.
+        #[arg(long, value_name = "DIR")]
+        work_dir: Option<std::path::PathBuf>,
+
+        /// Only build repositories whose URL matches (repeatable; globs
+        /// allowed, e.g. `git@github.com:my-org/*`). Without it, any
+        /// repository a cache user offloads is built.
+        #[arg(long = "allow-repo", value_name = "URL")]
+        allow_repo: Vec<String>,
+
+        /// Don't advertise on the network; add it by address instead.
+        #[arg(long)]
+        no_mdns: bool,
+
+        /// Don't verify the remote cache's TLS certificate.
+        #[arg(long)]
+        insecure: bool,
+
+        /// Forget the cache it was paired with, and wait to be paired again.
+        #[arg(long)]
+        unpair: bool,
+
+        /// Run jobs with the executor's own environment. By default each job
+        /// gets its user's login-shell environment (`~/.profile`,
+        /// `~/.bashrc`), so tools like rustup's `cargo` are on its PATH.
+        #[arg(long)]
+        no_login_env: bool,
+
+        /// Clone every job afresh and delete it afterwards. By default each
+        /// repository keeps one warm checkout between jobs: it's reset to the
+        /// job's commit, but git-ignored files (`target/`, `node_modules/`)
+        /// and the local step cache are kept, so builds pick up where the
+        /// last job left off.
+        #[arg(long)]
+        fresh_checkouts: bool,
+    },
+    /// The executors paired with this project's remote cache that are online
+    /// now, with what each is doing and for how long.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Offline executors too.
+        #[arg(long)]
+        all: bool,
+    },
+    /// What an executor is doing — its job, if it has one — and when it was
+    /// last online.
+    Status {
+        /// Its name on the cache (or the start of its id).
+        name: String,
+    },
+    /// Cancel the job an executor is running. It stays paired and takes the
+    /// next one.
+    Stop {
+        /// Its name on the cache (or the start of its id).
+        name: String,
+    },
+    /// Unpair an executor from the cache. It waits to be paired again.
+    #[command(visible_alias = "rm")]
+    Remove {
+        /// Its name on the cache (or the start of its id).
+        name: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum OffloadCommand {
+    /// Recent offloaded jobs for this project.
+    #[command(visible_alias = "ls")]
+    List {
+        /// Every project's jobs, not only this one's.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Follow a job's log from the start, and fetch its outputs when it ends.
+    Logs { id: u32 },
+    /// Download a finished job's outputs into the offload directory.
+    Fetch { id: u32 },
+    /// Stop a job: a queued one at once, a running one within seconds.
+    Cancel { id: u32 },
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1883,136 +2015,4 @@ mod tests {
         let err = args.viz_from(Some("fancy"), true).unwrap_err();
         assert!(err.to_string().contains("terminal, tui or gui"), "{err}");
     }
-}
-
-#[derive(Subcommand, Debug)]
-pub enum PythonCommand {
-    /// Write the library as a wheel (`ciabatta_py-<version>-py3-none-any.whl`,
-    /// the `ciabatta-py` distribution), to install with pip yourself or
-    /// publish to a package index.
-    Wheel {
-        /// The directory to write it into.
-        #[arg(short, long, value_name = "DIR", default_value = ".")]
-        out: std::path::PathBuf,
-    },
-    /// pip-install the library into a Python: `<python> -m pip install` of
-    /// the wheel. Anything after `--` goes to pip (`-- --user`).
-    Install {
-        /// The interpreter to install into — `python3.12`, a virtualenv's
-        /// `bin/python`, `py -3.9`'s path on Windows. Defaults to `python3`
-        /// (`python` on Windows).
-        #[arg(long, value_name = "PYTHON")]
-        python: Option<String>,
-        /// Extra arguments for pip.
-        #[arg(last = true, value_name = "PIP_ARGS")]
-        pip_args: Vec<String>,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ExecutorCommand {
-    /// Run workflows for other machines.
-    ///
-    /// Advertises this machine on the local network (mDNS) and prints its
-    /// address and a pairing code. Add it on the remote cache's Executors page
-    /// — it's listed there when the cache is on the same network — or enter
-    /// the address and code by hand. Once paired it takes jobs from that cache
-    /// one at a time: clones the repository at the job's commit, runs the
-    /// workflow, streams the log back, and returns the steps' declared
-    /// outputs. The pairing is remembered across restarts.
-    Start {
-        /// What the executor is called on the cache (and what --offload-to
-        /// names). Defaults to the host name.
-        #[arg(long)]
-        name: Option<String>,
-
-        /// The port to listen on for pairing.
-        #[arg(long, default_value_t = crate::oven::DEFAULT_PORT)]
-        port: u16,
-
-        /// Where the executor keeps its identity and pairing. Defaults to
-        /// ~/.ciabatta/oven. A second executor on the same machine needs its
-        /// own — it is a different executor, with a pairing of its own.
-        #[arg(long, value_name = "DIR")]
-        dir: Option<std::path::PathBuf>,
-
-        /// Where repositories and job checkouts go. Defaults to <dir>/work.
-        #[arg(long, value_name = "DIR")]
-        work_dir: Option<std::path::PathBuf>,
-
-        /// Only build repositories whose URL matches (repeatable; globs
-        /// allowed, e.g. `git@github.com:my-org/*`). Without it, any
-        /// repository a cache user offloads is built.
-        #[arg(long = "allow-repo", value_name = "URL")]
-        allow_repo: Vec<String>,
-
-        /// Don't advertise on the network; add it by address instead.
-        #[arg(long)]
-        no_mdns: bool,
-
-        /// Don't verify the remote cache's TLS certificate.
-        #[arg(long)]
-        insecure: bool,
-
-        /// Forget the cache it was paired with, and wait to be paired again.
-        #[arg(long)]
-        unpair: bool,
-
-        /// Run jobs with the executor's own environment. By default each job
-        /// gets its user's login-shell environment (`~/.profile`,
-        /// `~/.bashrc`), so tools like rustup's `cargo` are on its PATH.
-        #[arg(long)]
-        no_login_env: bool,
-
-        /// Clone every job afresh and delete it afterwards. By default each
-        /// repository keeps one warm checkout between jobs: it's reset to the
-        /// job's commit, but git-ignored files (`target/`, `node_modules/`)
-        /// and the local step cache are kept, so builds pick up where the
-        /// last job left off.
-        #[arg(long)]
-        fresh_checkouts: bool,
-    },
-    /// The executors paired with this project's remote cache that are online
-    /// now, with what each is doing and for how long.
-    #[command(visible_alias = "ls")]
-    List {
-        /// Offline executors too.
-        #[arg(long)]
-        all: bool,
-    },
-    /// What an executor is doing — its job, if it has one — and when it was
-    /// last online.
-    Status {
-        /// Its name on the cache (or the start of its id).
-        name: String,
-    },
-    /// Cancel the job an executor is running. It stays paired and takes the
-    /// next one.
-    Stop {
-        /// Its name on the cache (or the start of its id).
-        name: String,
-    },
-    /// Unpair an executor from the cache. It waits to be paired again.
-    #[command(visible_alias = "rm")]
-    Remove {
-        /// Its name on the cache (or the start of its id).
-        name: String,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum OffloadCommand {
-    /// Recent offloaded jobs for this project.
-    #[command(visible_alias = "ls")]
-    List {
-        /// Every project's jobs, not only this one's.
-        #[arg(long)]
-        all: bool,
-    },
-    /// Follow a job's log from the start, and fetch its outputs when it ends.
-    Logs { id: u32 },
-    /// Download a finished job's outputs into the offload directory.
-    Fetch { id: u32 },
-    /// Stop a job: a queued one at once, a running one within seconds.
-    Cancel { id: u32 },
 }

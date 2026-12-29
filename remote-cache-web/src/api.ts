@@ -39,6 +39,56 @@ export async function api<T>(
   return body as T;
 }
 
+/**
+ * Save one of a release's files to the user's machine.
+ *
+ * Fetched rather than linked to: a plain link can't carry the session token,
+ * and putting the token in the address would leave it in logs and history.
+ */
+export async function downloadArtifact(
+  project: string,
+  key: string,
+  path: string,
+) {
+  await save(
+    `/api/projects/${encodeURIComponent(project)}/cache/${encodeURIComponent(key)}/artifact?${new URLSearchParams({ path })}`,
+    path.split("/").pop() || "artifact",
+  );
+}
+
+/** Save every file of a release, as one zip. */
+export async function downloadRelease(release: ProjectRelease) {
+  await save(
+    `/api/projects/${encodeURIComponent(release.project)}/releases/${encodeURIComponent(release.key)}/archive`,
+    `${release.name}-${release.version}.zip`.replace(/[^\w.-]/g, "-"),
+  );
+}
+
+async function save(from: string, name: string) {
+  const response = await fetch(from, {
+    headers: token ? { Authorization: "Bearer " + token } : {},
+  });
+  if (!response.ok) {
+    const text = await response.text();
+    let message = text || response.statusText;
+    try {
+      message = (JSON.parse(text) as { error?: string }).error || message;
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(message);
+  }
+  const url = URL.createObjectURL(await response.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = name;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  // The browser reads the blob after the click returns; give it time to.
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
 export async function login(username: string, password: string) {
   const body = await api<{ token: string }>("/api/auth/login", {
     method: "POST",
@@ -217,7 +267,10 @@ export interface Build extends BuildSummary {
   steps: Step[];
 }
 
-export interface Release {
+/** A version a project published: a `kind: release-push` step's output. */
+export interface ProjectRelease {
+  /** What it's opened by, and its files are downloaded under. */
+  key: string;
   project: string;
   project_name?: string;
   name: string;
@@ -225,6 +278,12 @@ export interface Release {
   created_at: string;
   commit: string | null;
   files: number;
+  size: number;
+}
+
+export interface Artifact {
+  path: string;
+  sha256?: string;
   size: number;
 }
 

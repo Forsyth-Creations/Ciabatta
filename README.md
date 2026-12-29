@@ -1837,8 +1837,10 @@ ciabatta releases push v1.4.2 --file 'dist/**' # what a release-push step does
 ciabatta releases pull v1.4.2 --into ./out     # what a release-pull step does
 ```
 
-The remote cache's page lists every project's releases under **Releases**
-(also at `/releases`).
+The remote cache's page groups releases by project under **Releases** (also at
+`/releases`). Click a release to see the files in it, each with its own download
+button, or take the whole release as a zip with **Download all**.
+`/releases?project=<name or id>` links straight to one project.
 
 ## Offloading
 

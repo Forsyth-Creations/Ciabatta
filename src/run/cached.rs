@@ -71,6 +71,8 @@ pub struct Session {
     /// `--force`: treat every entry as missing, so each step runs. Results are
     /// still stored, so the run leaves the cache refreshed rather than cold.
     force: bool,
+    /// What decisions since the tree last changed have learned about it.
+    shared: Shared,
     /// What happened, for the summary at the end.
     pub stats: Stats,
     /// What the session decided about each step, and why — handed to the run
@@ -407,6 +409,14 @@ pub struct Pending {
     upstream: BTreeMap<String, String>,
 }
 
+/// How long decisions may go on sharing what they learned about the tree. A
+/// run with nothing to build is over well within it; one held up on a person
+/// starts afresh afterwards.
+const SHARED_FOR: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What the run's decisions know about the tree so far, and since when.
+type Shared = Option<(std::time::Instant, crate::cache::scope::Remembered)>;
+
 impl Session {
     /// Open the cache for a run rooted at `root`.
     ///
@@ -437,11 +447,25 @@ impl Session {
             reporter: None,
             reused_locally: Vec::new(),
             force: false,
+            shared: None,
             stats: Stats::default(),
             reports: HashMap::new(),
             fresh_report: None,
             remote_status: None,
         })
+    }
+
+    /// Forget what decisions so far learned about the tree, because a step has
+    /// just finished changing it, or somebody editing a file has. Call it
+    /// whenever a step ends, however it ended.
+    ///
+    /// Until then they share it: what git ignores, where the sub-workspaces
+    /// are, what cargo resolves to. Working those out again for each step was
+    /// nearly all the time a run with nothing to build took. A step still
+    /// running doesn't matter, because one that needs what it writes isn't
+    /// decided until it has ended.
+    pub fn tree_changed(&mut self) {
+        self.shared = None;
     }
 
     /// Run every step regardless of what the cache holds (`--force`).
@@ -669,9 +693,28 @@ impl Session {
         // and the checkout's ignore rules; nothing changes the inputs between
         // the two (a remote hit restores outputs, which never are), so they
         // share what they learn. See `crate::cache::scope`.
-        let mut remembered = crate::cache::scope::Remembered::default();
+        //
+        // And with the other decisions since a step last ended: see
+        // `Self::tree_changed`. Taken out of `self` here, and put back unless
+        // this step's outputs are restored, which changes the tree too.
+        let shared = self
+            .shared
+            .take()
+            .filter(|(since, _)| since.elapsed() < SHARED_FOR);
+        let was_shared = shared.is_some();
+        let (mut since, mut remembered) =
+            shared.unwrap_or_else(|| (std::time::Instant::now(), Default::default()));
         let mut decision =
             blocking(|| remembered.run(|| crate::cache::plan(&target, &env_map, &self.store)))?;
+        // A step that is going to run reads the files as they are now, and its
+        // result is stored under this key. Hashes from a few seconds ago could
+        // file it under contents it was never built from.
+        if was_shared && !decision.is_reuse() {
+            since = std::time::Instant::now();
+            remembered = Default::default();
+            decision =
+                blocking(|| remembered.run(|| crate::cache::plan(&target, &env_map, &self.store)))?;
+        }
 
         // A step behind one that ran unaccounted has to run as well: its key
         // matching only means the key cannot see what happened upstream. This
@@ -764,6 +807,7 @@ impl Session {
                         current: p.current.map(str::to_string),
                     });
                 };
+                let _timing = crate::diagnostics::detail("ask the remote cache");
                 match crate::remote_cache::client::try_restore(
                     &remote.client,
                     &remote.project,
@@ -821,7 +865,6 @@ impl Session {
             })
         });
         let inputs = inputs?;
-        drop(remembered);
         let env_declared = crate::cache::graph::declared_env(&config, &env_map);
 
         // What the run view's file list reads, for a step still building or
@@ -939,6 +982,9 @@ impl Session {
             );
         }
         self.file_report(&step.name, report);
+        if !matches!(decision, Decision::Hit { .. }) {
+            self.shared = Some((since, remembered));
+        }
 
         match decision {
             Decision::Fresh { key, outputs } => {
@@ -960,6 +1006,7 @@ impl Session {
                 // — and a remote one told the server it was wanted on the way
                 // past, so only the local case needs reporting.
                 if source == Source::Local {
+                    let _timing = crate::diagnostics::detail("restore outputs");
                     self.store.restore(&key, &dir)?;
                     self.keep_alive(&key);
                 }
@@ -1026,6 +1073,7 @@ impl Session {
             env,
             upstream,
         } = *pending;
+        self.tree_changed();
 
         // The step has finished, so nothing moves under what follows: hashing
         // its outputs and checking what rustc and its build scripts read all
@@ -1153,6 +1201,7 @@ impl Session {
             if !remote.live() {
                 continue;
             }
+            let _timing = crate::diagnostics::detail("upload to the remote cache");
             let landed = crate::remote_cache::client::try_upload(
                 &remote.client,
                 &remote.project,
@@ -2074,6 +2123,70 @@ mod tests {
             "an unchanged graph must reuse everything: {notes:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Decisions share what they learned about the tree, but only until a step
+    /// ends: the next one has to see what it wrote.
+    #[tokio::test]
+    async fn a_step_that_ends_is_seen_by_the_next_decision() {
+        let root = scratch("shared_until_a_step_ends");
+        write(&root, "src/a.rs", "fn a() {}");
+        write(&root, "dist/out", "built");
+        let (cached, _) = configs();
+        let build = step("build", &[], cached);
+        let codegen = step("codegen", &[], CacheConfig::default());
+        let env = HashMap::new();
+        let mut session = Session::open(&root, &CiabattaConfig::default()).unwrap();
+        run_all(&mut session, std::slice::from_ref(&build)).await;
+        assert!(matches!(
+            session.before(&build, &env).await.unwrap(),
+            Action::Skip { .. }
+        ));
+
+        let Action::Run { token, .. } = session.before(&codegen, &env).await.unwrap() else {
+            panic!("a step that isn't cached runs");
+        };
+        write(&root, "src/a.rs", "fn a() { generated() }");
+        session.after(&codegen, token, 5).await;
+        assert!(
+            matches!(
+                session.before(&build, &env).await.unwrap(),
+                Action::Run { .. }
+            ),
+            "what codegen wrote has to rebuild it"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A step that will run is keyed on the files as they are when it starts,
+    /// not as an earlier decision read them: its result is stored under that
+    /// key, and handed to everyone who has those files.
+    #[tokio::test]
+    async fn a_step_about_to_run_is_keyed_on_the_files_as_they_are() {
+        let root = scratch("shared_rebuild");
+        write(&root, "src/a.rs", "fn a() {}");
+        write(&root, "dist/out", "built");
+        let (cached, _) = configs();
+        let build = step("build", &[], cached.clone());
+        let env = HashMap::new();
+        let mut session = Session::open(&root, &CiabattaConfig::default()).unwrap();
+        run_all(&mut session, std::slice::from_ref(&build)).await;
+        assert!(matches!(
+            session.before(&build, &env).await.unwrap(),
+            Action::Skip { .. }
+        ));
+
+        // Somebody saves a file while the run is deciding.
+        write(&root, "src/a.rs", "fn a() { edited() }");
+        let other = step("other", &[], cached);
+        let Action::Run { token, .. } = session.before(&other, &env).await.unwrap() else {
+            panic!("it has never been built");
+        };
+        assert_eq!(
+            token.inputs[0].sha256,
+            crate::cache::hash_file(&root.join("src/a.rs")).unwrap()
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

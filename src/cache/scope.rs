@@ -20,12 +20,13 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use super::cargo::Resolved;
 
 #[derive(Default)]
 struct Memo {
-    not_ignored: HashMap<PathBuf, HashSet<String>>,
+    not_ignored: HashMap<PathBuf, Arc<HashSet<String>>>,
     members: HashMap<PathBuf, Vec<String>>,
     resolved: HashMap<String, Resolved>,
     hashes: HashMap<PathBuf, String>,
@@ -102,8 +103,8 @@ where
 
 pub(super) fn not_ignored(
     dir: PathBuf,
-    compute: impl FnOnce() -> anyhow::Result<HashSet<String>>,
-) -> anyhow::Result<HashSet<String>> {
+    compute: impl FnOnce() -> anyhow::Result<Arc<HashSet<String>>>,
+) -> anyhow::Result<Arc<HashSet<String>>> {
     remembered(|m| &mut m.not_ignored, dir, compute)
 }
 

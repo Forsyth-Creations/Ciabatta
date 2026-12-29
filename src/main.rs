@@ -9,6 +9,7 @@ mod config;
 mod configure;
 mod convert;
 mod daemon;
+mod diagnostics;
 mod environment;
 mod example;
 mod format;
@@ -475,6 +476,10 @@ async fn cmd_workflow(
     bare_name: bool,
     custom_args: &[String],
 ) -> Result<()> {
+    if args.diagnostics {
+        diagnostics::enable();
+    }
+    let compiling = diagnostics::phase("read the config and compile the graph");
     let cwd = env::current_dir().context("Failed to get current directory")?;
     if let Some(version) = args.release.take() {
         args.env
@@ -688,7 +693,8 @@ async fn cmd_workflow(
         return cmd_workflow_gui(&args, &workflows, &ws.root, &cwd, vars, custom_args).await;
     }
 
-    execute_workflow(
+    drop(compiling);
+    let outcome = execute_workflow(
         &name,
         &resolved,
         &cfg,
@@ -707,7 +713,12 @@ async fn cmd_workflow(
             ..Default::default()
         },
     )
-    .await
+    .await;
+    // Failed or not: a run that took too long to fail is worth explaining too.
+    if let Some(report) = diagnostics::report() {
+        eprintln!("{report}");
+    }
+    outcome
 }
 
 /// Whether this run gets a `prefetch` node: `--prefetch`, or
@@ -2287,7 +2298,10 @@ async fn execute_workflow(
     // What the run depends on, environment-wise, before a step touches it. It
     // goes to stderr when the TUI is about to take the screen, so it survives
     // in the scrollback the same way the graph drawing does.
-    report_run_dependencies(resolved, name, root, vars, use_tui);
+    {
+        let _timing = diagnostics::phase("summarize what the run depends on");
+        report_run_dependencies(resolved, name, root, vars, use_tui);
+    }
 
     // Resolve the container runtime once up front so every transfer step shares
     // it. A workflow that never touches a container registry doesn't need one,

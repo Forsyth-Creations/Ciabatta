@@ -1240,6 +1240,13 @@ pub struct WorkflowArgs {
     #[arg(long = "env-profile", alias = "env_profile", value_name = "NAME")]
     pub env_profile: Option<String>,
 
+    /// Once the run is over, say where the time went: compiling the graph,
+    /// deciding what to reuse, waiting on steps, storing what they produced —
+    /// and what the cache was doing meanwhile. For a run that is slower than
+    /// its steps are.
+    #[arg(long, conflicts_with_all = ["graph", "gui", "offload", "offload_to", "offload_tags", "fetch_only"])]
+    pub diagnostics: bool,
+
     /// Hold every step to the files it declared: run it in an isolated copy of
     /// the tree containing only its `cache.inputs`, then take its declared
     /// outputs back.

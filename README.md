@@ -281,6 +281,9 @@ ciabatta build` is `ciabatta build --only api`, as long as that package
 - `--offload` — run it on an oven executor instead, through the remote cache;
   `--offload-to NAME` picks the executor, `--offload-tag TAG` one tagged for
   the job. See [Offloading](#offloading).
+- `--diagnostics` — once the run is over, say where the time went: compiling
+  the graph, deciding what to reuse, waiting on steps, storing results, and
+  what the cache was doing meanwhile. For a run that is slower than its steps.
 - `--release VERSION` — the release a `kind: release-pull` step fetches (and a
   push publishes, unless the step names a version). Sets `CIABATTA_RELEASE`.
 - `--viz terminal|tui|gui` — how to show the run. Defaults to `CIABATTA_VIZ`,

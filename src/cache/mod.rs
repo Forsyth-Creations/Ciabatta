@@ -46,6 +46,7 @@ pub mod store;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -623,7 +624,7 @@ impl CacheConfig {
             dir,
             &self.inputs,
             &self.input_exclude(dir, own),
-            kept.as_ref(),
+            kept.as_deref(),
             hash,
         )?;
         // An upstream step's outputs, unfiltered by `gitignore` and by the
@@ -728,7 +729,7 @@ impl CacheConfig {
 
     /// With `gitignore: true`, every path under `dir` git would keep; `None`
     /// when the setting is off and nothing is filtered.
-    fn kept_by_gitignore(&self, dir: &Path) -> Result<Option<HashSet<String>>> {
+    fn kept_by_gitignore(&self, dir: &Path) -> Result<Option<Arc<HashSet<String>>>> {
         if self.gitignore.unwrap_or(false) {
             not_ignored(dir).map(Some)
         } else {
@@ -767,6 +768,17 @@ impl CacheConfig {
             .map(|f| f.path)
             .filter(|path| outputs.matches(path))
             .collect())
+    }
+
+    /// Whether the input `glob`, on its own, comes to any file once what is
+    /// kept out of the inputs is.
+    pub fn contributes(&self, glob: &str, dir: &Path, own: Option<&str>) -> bool {
+        let Ok(kept) = self.kept_by_gitignore(dir) else {
+            return false;
+        };
+        let exclude = self.input_exclude(dir, own);
+        matching(dir, &[glob.to_string()], &exclude, kept.as_deref(), false)
+            .is_ok_and(|files| !files.is_empty())
     }
 
     /// The files this build writes, listed but not hashed.
@@ -881,6 +893,7 @@ pub fn nested_workspaces_except(dir: &Path, own: Option<&str>) -> Vec<String> {
 /// `cache.cargo` closure has to reach into.
 pub fn nested_workspaces_through(dir: &Path, through: impl Fn(&str) -> bool) -> Vec<String> {
     let all = scope::members(dir.to_path_buf(), || {
+        let _timing = crate::diagnostics::detail("look for sub-workspaces");
         let mut all = Vec::new();
         collect_members(dir, dir, 0, &mut all);
         all
@@ -979,6 +992,7 @@ pub fn hash_file(path: &Path) -> Result<String> {
 }
 
 fn hash_file_now(path: &Path) -> Result<String> {
+    let _timing = crate::diagnostics::detail("hash files");
     let mut file =
         std::fs::File::open(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let mut hasher = Sha256::new();
@@ -1044,13 +1058,17 @@ pub fn list_matching(dir: &Path, patterns: &[String], exclude: &[String]) -> Res
 /// Works outside a git checkout too: a `.gitignore` says what's derived
 /// whether or not anyone has run `git init`, and a CI job building from a
 /// source tarball should get the same key as one building from a clone.
-pub fn not_ignored(dir: &Path) -> Result<HashSet<String>> {
-    scope::not_ignored(dir.to_path_buf(), || not_ignored_now(dir))
+pub fn not_ignored(dir: &Path) -> Result<Arc<HashSet<String>>> {
+    scope::not_ignored(dir.to_path_buf(), || not_ignored_now(dir).map(Arc::new))
 }
 
 fn not_ignored_now(dir: &Path) -> Result<HashSet<String>> {
-    let mut kept = HashSet::new();
-    let walk = ignore::WalkBuilder::new(dir)
+    let _timing = crate::diagnostics::detail("walk for what git ignores");
+    let kept = std::sync::Mutex::new(HashSet::new());
+    let failed = std::sync::Mutex::new(None);
+    // On several threads, which pays off as soon as a checkout holds more than
+    // a handful of directories. The answer is a set, so their order is moot.
+    ignore::WalkBuilder::new(dir)
         .hidden(false)
         .parents(false)
         .ignore(false)
@@ -1059,18 +1077,50 @@ fn not_ignored_now(dir: &Path) -> Result<HashSet<String>> {
         .git_exclude(true)
         .require_git(false)
         .filter_entry(|entry| entry.file_name() != ".git" && !is_state_dir(entry.path()))
-        .build();
-    for entry in walk {
-        let entry = entry.with_context(|| format!("Failed to walk {}", dir.display()))?;
-        let Ok(rel) = entry.path().strip_prefix(dir) else {
-            continue;
-        };
-        let rel = rel.to_string_lossy().replace('\\', "/");
-        if !rel.is_empty() {
-            kept.insert(rel);
+        .threads(std::thread::available_parallelism().map_or(1, |n| n.get().min(8)))
+        .build_parallel()
+        .run(|| {
+            let mut found = Found {
+                paths: Vec::new(),
+                into: &kept,
+            };
+            let failed = &failed;
+            Box::new(move |entry| {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(e) => {
+                        failed.lock().unwrap().get_or_insert(e);
+                        return ignore::WalkState::Quit;
+                    }
+                };
+                if let Ok(rel) = entry.path().strip_prefix(dir) {
+                    let rel = rel.to_string_lossy().replace('\\', "/");
+                    if !rel.is_empty() {
+                        found.paths.push(rel);
+                    }
+                }
+                ignore::WalkState::Continue
+            })
+        });
+    if let Some(e) = failed.into_inner().unwrap() {
+        return Err(e).with_context(|| format!("Failed to walk {}", dir.display()));
+    }
+    Ok(kept.into_inner().unwrap())
+}
+
+/// What one thread of [`not_ignored_now`] has found, handed over when it ends
+/// so the threads don't queue for the lock at every file.
+struct Found<'a> {
+    paths: Vec<String>,
+    into: &'a std::sync::Mutex<HashSet<String>>,
+}
+
+impl Drop for Found<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut into) = self.into.lock() {
+            into.extend(self.paths.drain(..));
         }
     }
-    Ok(kept)
 }
 
 /// Every path under `dir`, ignored or not, each with whether it is a
@@ -1191,6 +1241,10 @@ fn walk(
     seen: &mut BTreeMap<String, FileHash>,
     mut skipped: Option<&mut BTreeMap<String, ExcludedInput>>,
 ) -> Result<()> {
+    let _timing = crate::diagnostics::detail(match hash {
+        true => "match input and output patterns, hashing what they match",
+        false => "match input and output patterns, listing what they match",
+    });
     for pattern in patterns {
         let normalized = normalize_glob(pattern);
         // `glob` has no notion of a trailing slash; strip it so `src/` reaches
@@ -1218,11 +1272,137 @@ fn walk(
         let Some(pattern_str) = joined.to_str() else {
             continue;
         };
+        if let Some((base, tail)) = split_recursive(pattern_str) {
+            let tail =
+                Tail::new(tail).with_context(|| format!("Invalid cache pattern '{pattern}'"))?;
+            let bases =
+                glob::glob(base).with_context(|| format!("Invalid cache pattern '{pattern}'"))?;
+            for base in bases.flatten().filter(|base| base.is_dir()) {
+                descend(
+                    dir,
+                    &base,
+                    &tail,
+                    filter,
+                    hash,
+                    seen,
+                    skipped.as_deref_mut(),
+                )?;
+            }
+            continue;
+        }
         let entries = glob::glob(pattern_str)
             .with_context(|| format!("Invalid cache pattern '{pattern}'"))?;
 
         for entry in entries.flatten() {
             collect_into(dir, &entry, filter, hash, seen, skipped.as_deref_mut())?;
+        }
+    }
+    Ok(())
+}
+
+/// `base/**/tail`, taken apart — or `None` for a pattern with no `**`, or with
+/// a second one, which [`descend`] doesn't handle and `glob` expands whole.
+fn split_recursive(pattern: &str) -> Option<(&str, &str)> {
+    let (base, tail) = pattern.split_once("/**/")?;
+    let again = tail.split('/').any(|component| component == "**");
+    (!base.is_empty() && !tail.is_empty() && !again).then_some((base, tail))
+}
+
+/// What follows the `**` in a pattern, matched at every directory below it.
+enum Tail {
+    /// One component, matched against each name in the directory.
+    Name(glob::Pattern),
+    /// Several, expanded from the directory by `glob`.
+    Path(String),
+}
+
+impl Tail {
+    fn new(tail: &str) -> Result<Self> {
+        Ok(if tail.contains('/') {
+            glob::Pattern::new(tail)?;
+            Tail::Path(tail.to_string())
+        } else {
+            Tail::Name(glob::Pattern::new(tail)?)
+        })
+    }
+
+    /// `*`: whatever is in a directory matches, at every depth.
+    fn is_everything(&self) -> bool {
+        matches!(self, Tail::Name(name) if name.as_str() == "*")
+    }
+}
+
+fn leaves_out(dir: &Path, path: &Path, filter: &Filter<'_>) -> bool {
+    path.strip_prefix(dir).is_ok_and(|rel| {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        filter.left_out(&rel).is_some()
+    })
+}
+
+/// Collect what `tail` matches in `at` and in every directory below it.
+///
+/// `glob` would expand the `**` first and leave the filtering for later, which
+/// reads all of `node_modules/` and `target/` to throw every path in them
+/// away: seconds, in a checkout where the files worth hashing take
+/// milliseconds. This never enters a directory [`Filter::prunes`].
+fn descend(
+    dir: &Path,
+    at: &Path,
+    tail: &Tail,
+    filter: &Filter<'_>,
+    hash: bool,
+    seen: &mut BTreeMap<String, FileHash>,
+    mut skipped: Option<&mut BTreeMap<String, ExcludedInput>>,
+) -> Result<()> {
+    if is_state_dir(at) {
+        return Ok(());
+    }
+    if let Ok(rel) = at.strip_prefix(dir) {
+        let rel = rel.to_string_lossy().replace('\\', "/");
+        if !rel.is_empty() && filter.prunes(&rel) {
+            // Records it as left out, and goes no further.
+            return collect_into(dir, at, filter, hash, seen, skipped);
+        }
+    }
+    if let Tail::Path(tail) = tail
+        && let Some(at) = at.to_str()
+    {
+        let pattern = format!("{}/{tail}", glob::Pattern::escape(at));
+        for entry in glob::glob(&pattern)?.flatten() {
+            collect_into(dir, &entry, filter, hash, seen, skipped.as_deref_mut())?;
+        }
+    }
+    let entries = match std::fs::read_dir(at) {
+        Ok(entries) => entries,
+        // `glob` passes over what it can't read. A pattern asking for
+        // everything has to say so instead: the key would be missing files.
+        Err(_) if !tail.is_everything() => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", at.display())),
+    };
+    let mut children: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    children.sort();
+    for child in children {
+        let is_dir = child.is_dir();
+        if let Tail::Name(pattern) = tail
+            && let Some(name) = child.file_name().and_then(|name| name.to_str())
+            && pattern.matches(name)
+            // With `*`, what is in a matched directory is matched in its own
+            // right below, so walking it from here too would only repeat it.
+            // One that is left out still goes, to be reported as such.
+            && !(is_dir && tail.is_everything() && !leaves_out(dir, &child, filter))
+        {
+            collect_into(dir, &child, filter, hash, seen, skipped.as_deref_mut())?;
+        }
+        if is_dir {
+            descend(
+                dir,
+                &child,
+                tail,
+                filter,
+                hash,
+                seen,
+                skipped.as_deref_mut(),
+            )?;
         }
     }
     Ok(())
@@ -1250,6 +1430,17 @@ impl Filter<'_> {
             return Some((Policy::Gitignore, String::new()));
         }
         None
+    }
+}
+
+impl Filter<'_> {
+    /// Whether everything under the directory `rel` is certain to be left out,
+    /// so that there is no need to look. Narrower than [`Self::left_out`]: a
+    /// glob like `**/dist` leaves out the directory, but not a file in it that
+    /// a pattern matches by name.
+    fn prunes(&self, rel: &str) -> bool {
+        self.rules.iter().any(|(_, excluder)| excluder.covers(rel))
+            || self.kept.is_some_and(|kept| !kept.contains(rel))
     }
 }
 
@@ -1398,6 +1589,13 @@ impl Excluder {
         self.matched(rel).is_some()
     }
 
+    /// Whether a pattern names the directory `rel`, or one above it, outright.
+    fn covers(&self, rel: &str) -> bool {
+        self.patterns
+            .iter()
+            .any(|p| rel == p.prefix.trim_end_matches('/') || rel.starts_with(&p.prefix))
+    }
+
     /// The first pattern `rel` matches, as written.
     fn matched(&self, rel: &str) -> Option<&str> {
         // Match each pattern both as a glob over the relative path and as a
@@ -1488,7 +1686,7 @@ impl CacheConfig {
                 ),
                 (Policy::Output, Excluder::new(dir, &self.outputs)),
             ],
-            kept: kept.as_ref(),
+            kept: kept.as_deref(),
         };
         let mut seen = BTreeMap::new();
         let mut skipped = BTreeMap::new();
@@ -3024,6 +3222,104 @@ mod tests {
         assert_eq!(excluded.len(), 1, "{excluded:?}");
         assert_eq!(excluded[0].path, "src/gen");
         assert!(excluded[0].dir);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `**` is expanded here rather than by `glob`, and has to find exactly
+    /// what `glob` would: a different answer is a different key.
+    #[test]
+    fn a_double_star_finds_what_glob_does() {
+        let root = scratch("descend_parity");
+        for file in [
+            "a.ts",
+            "src/a.ts",
+            "src/deep/b.ts",
+            "src/deep/b.js",
+            "src/deep/[x]/c.ts",
+            "src/dir.ts/inner.md",
+            "src/dist/out.ts",
+            "pkg/one/src/x.ts",
+            "pkg/one/dist/y.ts",
+            "pkg/two/src/sub/z.ts",
+            ".hidden/h.ts",
+        ] {
+            write(&root, file, file);
+        }
+        for exclude in [vec![], vec!["src/deep"], vec!["**/dist"], vec!["pkg/*"]] {
+            let exclude: Vec<String> = exclude.into_iter().map(String::from).collect();
+            for pattern in [
+                "**/*",
+                "**/*.ts",
+                "**/a.ts",
+                "src/**/*",
+                "src/**/*.ts",
+                "pkg/*/**/*.ts",
+                "**/src/*.ts",
+                "**/src/**/*.ts",
+                "**/[bx].*",
+                "a.ts/**/*",
+                "missing/**/*",
+            ] {
+                let filter = Filter {
+                    rules: vec![(Policy::Exclude, Excluder::new(&root, &exclude))],
+                    kept: None,
+                };
+                let mut expected = BTreeMap::new();
+                let full = root.join(pattern);
+                for path in glob::glob(full.to_str().unwrap()).unwrap().flatten() {
+                    collect_into(&root, &path, &filter, false, &mut expected, None).unwrap();
+                }
+                let expected: Vec<String> = expected.into_keys().collect();
+                let found: Vec<String> = list_matching(&root, &[pattern.into()], &exclude)
+                    .unwrap()
+                    .into_iter()
+                    .map(|f| f.path)
+                    .collect();
+                assert_eq!(found, expected, "{pattern} without {exclude:?}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `**/*` never opens a directory that is ignored or excluded outright.
+    /// Here opening one is an error; in a real checkout it is `node_modules/`,
+    /// and seconds.
+    #[cfg(unix)]
+    #[test]
+    fn a_double_star_stays_out_of_what_is_left_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = scratch("descend_prunes");
+        write(&root, ".gitignore", "node_modules/\n");
+        write(&root, "src/main.ts", "main()");
+        write(&root, "src/gen/a.ts", "a");
+        write(&root, "node_modules/a/index.ts", "a");
+        write(&root, ".ciabatta/cache/blob.ts", "a");
+        let closed = ["src/gen", "node_modules", ".ciabatta/cache"].map(|d| root.join(d));
+        let allow = |mode| {
+            for dir in &closed {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        let config = CacheConfig {
+            enabled: Some(true),
+            inputs: vec!["**/*".into()],
+            exclude: vec!["src/gen".into()],
+            gitignore: Some(true),
+            ..Default::default()
+        };
+        // The ignore walk itself lists `src/gen`, so it goes first.
+        let (inputs, excluded) = scope::planning(|| {
+            not_ignored(&root).unwrap();
+            allow(0o000);
+            let inputs = config.list_inputs(&root, None);
+            let excluded = config.excluded_inputs(&root, None);
+            allow(0o755);
+            (inputs.unwrap(), excluded.unwrap())
+        });
+        let inputs: Vec<String> = inputs.into_iter().map(|f| f.path).collect();
+        assert_eq!(inputs, [".gitignore", "src/main.ts"]);
+        let excluded: Vec<String> = excluded.into_iter().map(|e| e.path).collect();
+        assert_eq!(excluded, ["node_modules", "src/gen"]);
         let _ = std::fs::remove_dir_all(&root);
     }
 

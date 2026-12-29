@@ -164,6 +164,11 @@ pub fn unmatched_inputs(
         .map(|files| files.into_iter().map(|f| f.path).collect());
     let mut unmatched = Vec::new();
     for glob in &cache.inputs {
+        // Nearly every glob is fine, and this answers that without listing the
+        // `node_modules/` beside what it matches.
+        if cache.contributes(glob, dir, member) {
+            continue;
+        }
         let Some(alone) = listed(glob) else { continue };
         if !alone.is_empty() {
             // It matches files. Worth saying only when every one of them is
@@ -281,11 +286,34 @@ fn collect_now(
         config,
     };
 
-    let mut all: Vec<TargetDeps> = steps
-        .iter()
-        .filter(|step| !step.recover)
-        .map(|step| one(&context, root, step, detail))
-        .collect();
+    // Each step's account is its own, so they are worked out side by side. A
+    // thread remembers what it learned for its own steps only, which is why
+    // there are few of them.
+    let counted: Vec<&RunStep> = steps.iter().filter(|step| !step.recover).collect();
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    let chunks = counted.chunks(counted.len().div_ceil(threads).max(1));
+    let mut all: Vec<TargetDeps> = std::thread::scope(|scope| {
+        let running: Vec<_> = chunks
+            .map(|chunk| {
+                let context = &context;
+                scope.spawn(move || {
+                    crate::cache::scope::planning(|| {
+                        chunk
+                            .iter()
+                            .map(|step| one(context, root, step, detail))
+                            .collect::<Vec<_>>()
+                    })
+                })
+            })
+            .collect();
+        running
+            .into_iter()
+            .flat_map(|thread| match thread.join() {
+                Ok(deps) => deps,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    });
 
     // A file rustc read that an upstream step produced is keyed through
     // `needs` already — only what nobody accounts for is worth a warning.

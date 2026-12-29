@@ -657,6 +657,10 @@ const COMMANDS: CommandGroup[] = [
             "Print plain progress, whatever CIABATTA_VIZ says. Same as --viz terminal.",
           ],
           [
+            "--diagnostics",
+            "Once the run is over, say where the time went: compiling the graph, deciding what to reuse, waiting on steps, storing results.",
+          ],
+          [
             "--authoritative",
             "Run each step against only the files it declared — the way to find an incomplete inputs list.",
           ],

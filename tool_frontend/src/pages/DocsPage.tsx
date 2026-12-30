@@ -1958,7 +1958,8 @@ cache:
           and fails now, with its sandbox left on disk to look at — instead of
           quietly being handed a stale result weeks later. Add{" "}
           <C>--sandbox-also node_modules</C> for the ambient state that
-          genuinely isn&apos;t a source file.
+          genuinely isn&apos;t a source file, and likewise for the directory a
+          step reads an earlier step&apos;s output from.
         </P>
       </>
     ),

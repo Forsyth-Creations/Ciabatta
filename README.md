@@ -1532,6 +1532,9 @@ ciabatta build --authoritative \
   --sandbox-also package.json --sandbox-also yarn.lock --sandbox-also .yarnrc.yml
 ```
 
+The same goes for what an earlier step built: a step that reads the output of one
+it `needs` wants that directory named too, as in `--sandbox-also target`.
+
 Those paths are symlinked rather than copied, and everything they cover is
 explicitly outside what the run vouches for. That it's a flag rather than a
 config field is deliberate: a weakened check you retype at the call site stays

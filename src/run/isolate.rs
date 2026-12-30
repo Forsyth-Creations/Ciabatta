@@ -168,6 +168,16 @@ impl Isolation {
         std::fs::create_dir_all(&dir)
             .with_context(|| format!("Failed to create {}", dir.display()))?;
 
+        // Where the step runs is another matter: its own package, as in an
+        // ordinary run. Made even when nothing was declared in it, since a
+        // step can't start in a directory that isn't there.
+        let cwd = root.join(step.cwd.as_deref().unwrap_or(""));
+        if !within(&root, &cwd) {
+            anyhow::bail!("step '{}' runs outside the project root", step.name);
+        }
+        std::fs::create_dir_all(&cwd)
+            .with_context(|| format!("Failed to create {}", cwd.display()))?;
+
         let inputs = config.list_inputs(&declared.dir, declared.member.as_deref())?;
         let mut copied = 0usize;
         for input in &inputs {
@@ -197,6 +207,7 @@ impl Isolation {
         Ok(Some(Sandbox {
             root,
             dir,
+            cwd,
             real: declared.dir.clone(),
             config,
             staged: copied,
@@ -258,6 +269,13 @@ impl Isolation {
                     output.path,
                 );
             }
+            // Written through a `--sandbox-also` link, it is in the real tree
+            // already. Copying a file onto itself would empty it.
+            if let (Ok(from), Ok(to)) = (from.canonicalize(), to.canonicalize())
+                && from == to
+            {
+                continue;
+            }
             if let Some(parent) = to.parent() {
                 std::fs::create_dir_all(parent)
                     .with_context(|| format!("Failed to create {}", parent.display()))?;
@@ -307,8 +325,10 @@ impl Isolation {
 pub struct Sandbox {
     /// The sandbox's own root — the mirror of the project root.
     pub root: PathBuf,
+    /// The sandbox's copy of the directory its declared paths are relative to.
+    dir: PathBuf,
     /// Where the step runs: the sandbox's copy of its working directory.
-    pub dir: PathBuf,
+    pub cwd: PathBuf,
     /// The real directory outputs are copied back into.
     real: PathBuf,
     config: CacheConfig,
@@ -497,6 +517,73 @@ mod tests {
             std::fs::read_to_string(root.join("editors/dist/out.vsix")).unwrap(),
             "packaged",
         );
+    }
+
+    /// Declared paths start at the root, but a step runs in its own package,
+    /// just as it does without the flag.
+    #[test]
+    fn a_step_runs_in_its_own_package() {
+        let root = scratch("cwd");
+        std::fs::create_dir_all(root.join("packages/api")).unwrap();
+        std::fs::write(root.join("packages/api/main.py"), "").unwrap();
+        std::fs::write(root.join("shared.txt"), "").unwrap();
+        let context = Fixed {
+            dir: root.clone(),
+            config: CacheConfig {
+                inputs: vec!["packages/api/main.py".into(), "shared.txt".into()],
+                ..Default::default()
+            },
+        };
+        let mut api = step("api:build");
+        api.cwd = Some("packages/api".into());
+        // Declares nothing of its own, only the shared file.
+        let mut docs = step("docs:build");
+        docs.cwd = Some("packages/docs".into());
+        let mut outside = step("outside");
+        outside.cwd = Some("../elsewhere".into());
+        let steps = vec![api, docs, outside];
+        let mut isolation = Isolation::plan(&root, &steps, &context, &[]);
+        let mut prepare = |i: usize| isolation.prepare(&steps[i], &HashMap::new());
+
+        let sandbox = prepare(0).unwrap().expect("sandboxed");
+        assert_eq!(sandbox.cwd, sandbox.root.join("packages/api"));
+        assert!(sandbox.cwd.join("main.py").is_file());
+        assert!(sandbox.cwd.join("../../shared.txt").is_file());
+        assert!(prepare(1).unwrap().expect("sandboxed").cwd.is_dir());
+        assert!(prepare(2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `--sandbox-also dist` and an output in `dist/`: the step writes straight
+    /// into the real tree, and collecting it must leave it as written.
+    #[cfg(unix)]
+    #[test]
+    fn an_output_written_through_a_link_is_not_emptied() {
+        let root = scratch("through_link");
+        std::fs::create_dir_all(root.join("dist")).unwrap();
+        std::fs::write(root.join("main.py"), "").unwrap();
+        let context = Fixed {
+            dir: root.clone(),
+            config: CacheConfig {
+                inputs: vec!["main.py".into()],
+                outputs: vec!["dist/menu.json".into()],
+                ..Default::default()
+            },
+        };
+        let steps = vec![step("build")];
+        let mut isolation = Isolation::plan(&root, &steps, &context, &["dist".into()]);
+        let sandbox = isolation
+            .prepare(&steps[0], &HashMap::new())
+            .unwrap()
+            .expect("sandboxed");
+        assert_eq!(sandbox.linked, 1);
+        std::fs::write(sandbox.cwd.join("dist/menu.json"), "written").unwrap();
+        isolation.collect(sandbox).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dist/menu.json")).unwrap(),
+            "written"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

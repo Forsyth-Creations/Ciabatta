@@ -26,6 +26,7 @@ mod secrets;
 mod shell;
 mod todo;
 mod tui;
+mod version_pin;
 mod watch;
 mod workspace;
 
@@ -505,6 +506,12 @@ async fn cmd_workflow(
 
     let mut workflows = vec![first.clone()];
     workflows.extend(args.also.iter().cloned());
+
+    // Before the graph is compiled, which a config written for another version
+    // might not survive. `--graph` only looks, so it is let through.
+    if !args.graph {
+        version_pin::check(&cwd)?;
+    }
 
     // Inside a package that defines this workflow, the run is that package
     // (and what it needs) — as if `--only <package>` had been typed. `cd`

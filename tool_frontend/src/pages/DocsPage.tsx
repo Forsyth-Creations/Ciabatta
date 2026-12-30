@@ -2449,7 +2449,8 @@ required_env: [API_URL, DEPLOY_TOKEN] # must be set, or the run won't start`}</P
           to several), and <strong>Actually ran</strong> draws only the steps
           this run did the work of: nothing skipped, reused from the cache,
           carried over from an earlier run or not reached. Two steps joined
-          through hidden ones are wired directly.
+          through hidden ones are wired directly. The browser remembers how
+          every switch in this menu was left, for the next run you open.
         </P>
         <P>
           Both lists key the cache. <C>required_env</C> values go in as a
@@ -3512,17 +3513,18 @@ export CIABATTA_VIZ=tui              # …or make that the default for every run
           output on the right. The top entry is the run itself, whose pane has
           every step&apos;s output interleaved.
         </P>
-        <Pre>{`⏳ waiting      🔍 checking the cache   📥 restoring     🏃 running
+        <Pre>{`⏳ waiting      🔍 checking the cache   📥 restoring     🔄 running
 ❓ asking       ✅ done                  📦 cached        ⏩ skipped
 🟡 failed as a warning                   ❌ failed        ⛔ not run
 ⚪ not needed (a recovery step nothing failed into)`}</Pre>
         <Bullets
           items={[
             <>
-              <C>↑</C>/<C>↓</C> (or <C>k</C>/<C>j</C>) move between steps;{" "}
+              <C>↑</C>/<C>↓</C> (or <C>k</C>/<C>j</C>) move between steps, wrapping
+              round at either end;{" "}
               <C>g</C>/<C>G</C> jump to the top and bottom; <C>n</C> jumps to
               the next failed step, or with none, the next one that&apos;s
-              running.
+              running. Or click a step to go straight to it.
             </>,
             <>
               <strong>The mouse wheel scrolls the output.</strong> Scrolling up
@@ -4923,6 +4925,18 @@ ciabatta remote-cache status         # hit rate, storage, retention`}</Pre>
           Nothing updates automatically. A build tool that swaps its own binary
           out from under a running CI job is a bad build tool; this notices,
           tells you, and waits to be asked.
+        </P>
+
+        <SubHeading>One version for everybody</SubHeading>
+        <Pre>{`# .ciabatta/ciabatta.yaml, at the repo's root
+version: 0.12.4`}</Pre>
+        <P>
+          Name a version at the top of the root config and any other ciabatta
+          refuses to run the repo&apos;s workflows, from the terminal, this app
+          or an executor, and says how to install the right one. The match is
+          exact. <C>--graph</C> and everything else that only looks still works.
+          Leave <C>version</C> out and any ciabatta will do. Versions before
+          0.12.4 ignore the setting.
         </P>
 
         <SubHeading>Uploading a new ciabatta to the cache</SubHeading>

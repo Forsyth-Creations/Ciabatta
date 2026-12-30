@@ -132,6 +132,7 @@ import {
   cacheTone,
   wasReused,
 } from "../components/CacheReport";
+import { useGraphSwitch } from "../state/graphView";
 import { useInspectMode } from "../state/inspect";
 import { CacheKeyFilesView } from "../components/CacheKeyFiles";
 import { CACHE_FILES_ANCHOR, ShortList } from "../components/ShortList";
@@ -695,26 +696,26 @@ function WorkflowPanel({
   const theme = useTheme();
   const choose = useChoose(runId);
   const { on: inspect } = useInspectMode();
-  const [showOrder, setShowOrder] = useState(false);
+  const [showOrder, setShowOrder] = useGraphSwitch("order", false);
   // Variables are dependencies, so the graph draws them like every other
   // dependency. The toggle is for the graphs where they'd crowd out the steps.
-  const [showEnv, setShowEnv] = useState(true);
+  const [showEnv, setShowEnv] = useGraphSwitch("environment", true);
   // Files are the other two dependencies — what a target reads, and what it
   // writes. Off by default: on a monorepo graph they double the node count, and
   // unlike variables they're only what you want when the question is caching.
-  const [showFiles, setShowFiles] = useState(false);
+  const [showFiles, setShowFiles] = useGraphSwitch("files", false);
   // The dependency node the graph is focused on — a variable, a set of inputs,
   // or a step's outputs. Held as a node id so all three focus the same way.
   const [focused, setFocused] = useState<string | null>(null);
   // A workflow file's steps stacked into one node. On by default: it's what
   // keeps a monorepo graph a graph of packages rather than of every command.
-  const [stacked, setStacked] = useState(true);
+  const [stacked, setStacked] = useGraphSwitch("stack", true);
   // The step each stack was last turned to, by stack key.
   const [chosen, setChosen] = useState<Record<string, string>>({});
   // One row of the graph per sub-workspace.
-  const [byWorkspace, setByWorkspace] = useState(false);
+  const [byWorkspace, setByWorkspace] = useGraphSwitch("by-workspace", false);
   // Leave out every step that was skipped, reused or never reached.
-  const [onlyRan, setOnlyRan] = useState(false);
+  const [onlyRan, setOnlyRan] = useGraphSwitch("only-ran", false);
   const [search, setSearch] = useState("");
   // Which of the search's matches the view is on.
   const [matchIndex, setMatchIndex] = useState(0);
@@ -728,7 +729,7 @@ function WorkflowPanel({
 
   // Fold the same workflow of several packages too. Until it's switched by
   // hand, the size of the graph decides.
-  const [byPhaseChoice, setByPhase] = useState<boolean | null>(null);
+  const [byPhaseChoice, setByPhase] = useGraphSwitch("fold-phases", null);
   const large = useMemo(() => {
     const { of } = workflowStacks(view, {}, null, false);
     const drawn = new Set(view.steps.map((s) => of.get(s.name) ?? s.name));

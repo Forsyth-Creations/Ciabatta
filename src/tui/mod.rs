@@ -381,6 +381,12 @@ async fn tui_loop(
                             app.browsing = true;
                             app.prompt_open = !app.prompt_open;
                         }
+                        MouseEventKind::Down(MouseButton::Left)
+                            if app.click_entry(mouse.column, mouse.row) =>
+                        {
+                            app.browsing = true;
+                            app.selection = None;
+                        }
                         MouseEventKind::Down(MouseButton::Left) => {
                             let at = Position { x: mouse.column, y: mouse.row };
                             app.selection = Selection::start(&[app.log_area], at);

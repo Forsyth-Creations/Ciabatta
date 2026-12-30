@@ -291,7 +291,7 @@ ciabatta build` is `ciabatta build --only api`, as long as that package
   piped, in CI or nested in another run's step, runs print plain text.
 - `--tui` — run inside the live terminal UI (`--viz tui`): steps on the left
   with a status emoji each, the selected one's output on the right. Arrow keys
-  pick a step, the mouse wheel scrolls its output (scrolling up holds the view
+  pick a step (or click one), the mouse wheel scrolls its output (scrolling up holds the view
   still; scroll to the bottom or press `f` to follow again), `s` sorts by name.
 - `--no-tui` — plain progress, whatever `CIABATTA_VIZ` says (`--viz terminal`).
 - `--gui` — watch the graph run live in a browser instead of the terminal
@@ -1795,6 +1795,18 @@ The download is checked against the advertised SHA-256 before anything on disk
 is touched. The **hash** decides, not the version string — rebuild and copy a
 new binary over the same path and your team still gets updated, because what's
 advertised is the content, which is also what the client verifies.
+
+**One version for everybody.** To hold a repo to one ciabatta, name it at the
+top of the **root** `ciabatta.yaml`:
+
+```yaml
+version: 0.12.4
+```
+
+Any other version then refuses to run its workflows, from the terminal, the web
+app or an executor, and prints the command that installs the right one. The match
+is exact. `--graph` and everything else that only looks still works. Leave
+`version` out and any ciabatta will do. Versions before 0.12.4 ignore the setting.
 
 Nothing updates automatically. A build tool that swaps its own binary out from
 under a running CI job is a bad build tool; this notices, tells you, and waits

@@ -39,6 +39,11 @@ pub fn bind_host() -> String {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct CiabattaConfig {
+    /// The ciabatta this workspace's workflows run on, e.g. `0.12.4`. Any other
+    /// version refuses to run them. Read from the monorepo root's config only.
+    /// See [`crate::version_pin`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<SystemConfig>,
     /// The `[workspace]` table: this directory's identity as a sub-workspace of

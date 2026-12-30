@@ -309,6 +309,7 @@ fn render_steps(f: &mut Frame, area: Rect, app: &mut App) {
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
     f.render_widget(block, area);
+    app.list_area = inner;
 
     let rows = inner.height as usize;
     if rows == 0 {
@@ -740,7 +741,7 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
             )
         }
         (false, Pane::Output) => format!(
-            " {state}{answer}↑↓ step · wheel scrolls · drag copies · c plain text · f follow · s sort · \
+            " {state}{answer}↑↓ or click step · wheel scrolls · drag copies · c plain text · f follow · s sort · \
              n next failure · e .env · q quit"
         ),
     };
@@ -785,6 +786,47 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
             terminal.draw(|f| render(f, &mut app)).unwrap();
         }
+    }
+
+    /// Clicks are aimed at what is on screen, so the rows are found by reading
+    /// the frame, with the list scrolled as well as at its top.
+    #[test]
+    fn clicking_a_step_selects_the_one_drawn_there() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let names: Vec<String> = (0..30).map(|i| format!("step-{i:02}")).collect();
+        let mut app = App::new("build", names.iter().map(String::as_str), false);
+        let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+        for start in [0, 30] {
+            app.selected = start;
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let list = app.list_area;
+            let drawn: Vec<(u16, String)> = (list.y..list.bottom())
+                .map(|y| {
+                    let row: String = (list.x..list.right())
+                        .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                        .collect();
+                    (y, row)
+                })
+                .filter(|(_, row)| row.contains("step-"))
+                .collect();
+            assert!(drawn.len() > 3, "{drawn:?}");
+            for (y, row) in drawn {
+                assert!(app.click_entry(list.x + 2, y));
+                let name = &app.selected_step().unwrap().name;
+                assert!(row.contains(name.as_str()), "{name} at {row}");
+            }
+            // The border above, and the output beside it, aren't the list.
+            assert!(!app.click_entry(list.x, list.y - 1));
+            assert!(!app.click_entry(list.right() + 1, list.y));
+        }
+
+        // Nor is the empty space under a short list.
+        let mut app = App::new("build", ["only"], false);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let list = app.list_area;
+        assert!(app.click_entry(list.x, list.y + 1));
+        assert!(!app.click_entry(list.x, list.y + 2));
+        assert_eq!(app.selected_step().unwrap().name, "only");
     }
 
     #[test]

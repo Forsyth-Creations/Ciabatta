@@ -317,6 +317,7 @@ fn config() -> crate::config::CiabattaConfig {
             ci: Some(one()),
             containers: Some(one()),
         }),
+        version: Some(one()),
         workspace: Some(workspace_meta()),
         workflows: HashMap::from([("build".to_string(), workflow())]),
         toolchain: HashMap::from([("cargo".to_string(), tool_spec())]),

@@ -6,6 +6,11 @@
   "type": "object",
   "additionalProperties": false,
   "properties": {
+    "version": {
+      "type": "string",
+      "description": "The exact ciabatta version this workspace's workflows run on. Any other version refuses to run them, and says how to install this one. Read from the monorepo root's config only.",
+      "examples": ["0.12.4"]
+    },
     "system": {
       "type": "object",
       "description": "Host-level settings for this checkout.",

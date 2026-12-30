@@ -47,7 +47,7 @@ impl StepStatus {
             StepStatus::Pending => "⏳",
             StepStatus::Checking => "🔍",
             StepStatus::Restoring => "📥",
-            StepStatus::Running => "🏃",
+            StepStatus::Running => "🔄",
             StepStatus::Asking => "❓",
             StepStatus::Succeeded => "✅",
             StepStatus::Cached => "📦",
@@ -233,6 +233,8 @@ pub struct App {
     /// The first entry the list is drawn from, kept between frames so moving
     /// the selection only scrolls the list once it reaches an edge.
     pub list_offset: usize,
+    /// Where the list's rows were last drawn, so a click can land on one.
+    pub list_area: ratatui::layout::Rect,
     /// The newest warning the run raised, shown as a banner over everything.
     pub banner: Option<String>,
     pub dry_run: bool,
@@ -294,6 +296,7 @@ impl App {
             scroll: None,
             seen_rows: None,
             list_offset: 0,
+            list_area: Default::default(),
             banner: None,
             dry_run,
             finished: false,
@@ -759,12 +762,14 @@ impl App {
         }
     }
 
+    /// Move down the list; past the bottom is the top again.
     pub fn select_next(&mut self) {
-        self.select(self.selected + 1);
+        self.select((self.selected + 1) % self.entries());
     }
 
+    /// Move up the list; past the top is the bottom.
     pub fn select_prev(&mut self) {
-        self.select(self.selected.saturating_sub(1));
+        self.select(self.selected.checked_sub(1).unwrap_or(self.entries() - 1));
     }
 
     pub fn select_first(&mut self) {
@@ -773,6 +778,21 @@ impl App {
 
     pub fn select_last(&mut self) {
         self.select(self.entries() - 1);
+    }
+
+    /// Select the entry drawn at a clicked spot. False when there isn't one
+    /// there, and the click is somebody else's.
+    pub fn click_entry(&mut self, column: u16, row: u16) -> bool {
+        let at = ratatui::layout::Position::new(column, row);
+        if !self.list_area.contains(at) {
+            return false;
+        }
+        let index = self.list_offset + usize::from(row - self.list_area.y);
+        if index >= self.entries() {
+            return false;
+        }
+        self.select(index);
+        true
     }
 
     /// Jump to the next step after the selection that failed, wrapping round —
@@ -964,6 +984,8 @@ mod tests {
         app.select_last();
         assert_eq!(app.selected_step().unwrap().name, "lint");
         app.select_next();
+        assert!(app.selected_step().is_none(), "past the bottom is the top");
+        app.select_prev();
         assert_eq!(app.selected_step().unwrap().name, "lint");
         app.select_first();
         assert!(app.selected_step().is_none());

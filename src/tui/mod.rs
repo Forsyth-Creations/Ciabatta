@@ -365,6 +365,11 @@ async fn tui_loop(
                             KeyCode::Char('G') => app.select_last(),
                             KeyCode::Char('n') => app.select_next_interesting(),
                             KeyCode::Char('s') => app.toggle_sort(),
+                            KeyCode::Char('w') => {
+                                app.narrow = !app.narrow;
+                                // The output wraps afresh, out from under it.
+                                app.selection = None;
+                            }
                             KeyCode::PageUp => app.scroll_up(page),
                             KeyCode::PageDown => app.scroll_down(page),
                             KeyCode::Char('u') if ctrl => app.scroll_up(page),

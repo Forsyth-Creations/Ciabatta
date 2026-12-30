@@ -3546,7 +3546,15 @@ export CIABATTA_VIZ=tui              # …or make that the default for every run
               terminals, but takes the step list along.
             </>,
             <>
-              <C>s</C> switches the list between run order and sorted by name.
+              <C>s</C> steps through the list&apos;s orders: run order; by name;
+              and by name with completed steps last, where each one drops to the
+              bottom as it finishes. Failures and warnings stay up with what is
+              still to run.
+            </>,
+            <>
+              <C>w</C> narrows the step list to give the output more room, and
+              widens it again. Narrow, it drops the clocks and shows the end of
+              a long name.
             </>,
             <>
               <C>e</C> (or <C>Tab</C>) swaps the output pane for the{" "}

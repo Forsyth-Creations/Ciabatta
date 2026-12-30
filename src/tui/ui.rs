@@ -13,6 +13,9 @@ use super::app::{App, Pane, Prompt, RunStatus, StepStatus};
 /// never so wide the output has no room.
 const LIST_MIN: u16 = 24;
 const LIST_MAX_PERCENT: u16 = 40;
+/// How wide the list is when it has been narrowed: a status and the end of a
+/// name, which is the part that tells one package's steps apart.
+const LIST_NARROW: u16 = 18;
 
 pub fn render(f: &mut Frame, app: &mut App) {
     let area = f.area();
@@ -292,6 +295,9 @@ fn render_body(f: &mut Frame, area: Rect, app: &mut App) {
 
 /// As wide as the longest name with its emoji and clock, within bounds.
 fn list_width(app: &App, screen: u16) -> u16 {
+    if app.narrow {
+        return LIST_NARROW;
+    }
     let longest = std::iter::once(app.run.name.chars().count())
         .chain(app.steps.iter().map(|s| s.name.chars().count()))
         .max()
@@ -303,8 +309,12 @@ fn list_width(app: &App, screen: u16) -> u16 {
 }
 
 fn render_steps(f: &mut Frame, area: Rect, app: &mut App) {
+    let title = match app.narrow {
+        true => " Steps ".to_string(),
+        false => format!(" Steps · {} ", app.sort.word()),
+    };
     let block = Block::default()
-        .title(format!(" Steps · {} ", app.sort.word()))
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Cyan));
     let inner = block.inner(area);
@@ -329,11 +339,16 @@ fn render_steps(f: &mut Frame, area: Rect, app: &mut App) {
         if index >= app.entries() {
             break;
         }
+        // Narrow, the name gets the clock's room, and keeps its end.
+        let fit = |name: &str| match app.narrow {
+            true => truncate_start(name, width.saturating_sub(4)),
+            false => name.to_string(),
+        };
         let line = if index == 0 {
             entry_line(
                 run_emoji(app),
-                &app.run.name,
-                Some(app.run.elapsed()),
+                &fit(&app.run.name),
+                (!app.narrow).then(|| app.run.elapsed()),
                 Style::default().add_modifier(Modifier::BOLD),
                 width,
             )
@@ -341,8 +356,8 @@ fn render_steps(f: &mut Frame, area: Rect, app: &mut App) {
             let step = app.listed(index - 1);
             entry_line(
                 step.status.emoji(),
-                &step.name,
-                step.elapsed(),
+                &fit(&step.name),
+                step.elapsed().filter(|_| !app.narrow),
                 name_style(step.status),
                 width,
             )
@@ -435,6 +450,19 @@ fn truncate(text: &str, width: usize) -> String {
     let mut cut: String = text.chars().take(width - 1).collect();
     cut.push('…');
     cut
+}
+
+/// [`truncate`] from the other end.
+fn truncate_start(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let kept: String = text.chars().skip(count + 1 - width).collect();
+    format!("…{kept}")
 }
 
 fn run_emoji(app: &App) -> &'static str {
@@ -741,7 +769,7 @@ fn render_help(f: &mut Frame, area: Rect, app: &App) {
             )
         }
         (false, Pane::Output) => format!(
-            " {state}{answer}↑↓ or click step · wheel scrolls · drag copies · c plain text · f follow · s sort · \
+            " {state}{answer}↑↓ or click step · wheel scrolls · drag copies · c plain text · f follow · s sort · w width · \
              n next failure · e .env · q quit"
         ),
     };
@@ -769,6 +797,31 @@ mod tests {
         let long = "x".repeat(200);
         let app = App::new("build", [long.as_str()], false);
         assert_eq!(list_width(&app, 200), 80);
+    }
+
+    #[test]
+    fn a_narrow_list_gives_the_output_its_room_and_keeps_the_ends_of_names() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let steps = ["packages/billing:compile", "packages/billing:lint"];
+        let mut app = App::new("build", steps, false);
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let before = app.log_area.width;
+        app.narrow = true;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        assert!(app.log_area.width > before + 10, "{before}");
+        let list = app.list_area;
+        let row = |y: u16| -> String {
+            (list.x..list.right())
+                .map(|x| terminal.backend().buffer()[(x, y)].symbol())
+                .collect()
+        };
+        assert!(row(list.y + 1).contains(":compile"), "{}", row(list.y + 1));
+        assert!(row(list.y + 2).contains(":lint"), "{}", row(list.y + 2));
+        for (w, h) in [(20, 8), (10, 4)] {
+            let mut tiny = Terminal::new(TestBackend::new(w, h)).unwrap();
+            tiny.draw(|f| render(f, &mut app)).unwrap();
+        }
     }
 
     #[test]

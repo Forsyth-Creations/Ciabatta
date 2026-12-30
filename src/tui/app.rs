@@ -102,6 +102,19 @@ impl StepStatus {
             StepStatus::Checking | StepStatus::Restoring | StepStatus::Running | StepStatus::Asking
         )
     }
+
+    /// Over with, and nothing about it to look into. A failure or a warning
+    /// isn't, nor is a step the run never got to.
+    pub fn is_complete(self) -> bool {
+        matches!(
+            self,
+            StepStatus::Succeeded
+                | StepStatus::Cached
+                | StepStatus::Carried
+                | StepStatus::Skipped
+                | StepStatus::NotNeeded
+        )
+    }
 }
 
 /// One step of the run, as the list and the log pane show it.
@@ -203,6 +216,9 @@ pub enum SortOrder {
     Run,
     /// Alphabetical, so a step is quick to find in a big monorepo.
     Name,
+    /// Alphabetical, with completed steps moved below the rest as they finish,
+    /// so what is left to watch stays at the top.
+    NameCompletedLast,
 }
 
 impl SortOrder {
@@ -210,6 +226,7 @@ impl SortOrder {
         match self {
             SortOrder::Run => "run order",
             SortOrder::Name => "by name",
+            SortOrder::NameCompletedLast => "by name, done last",
         }
     }
 }
@@ -233,6 +250,8 @@ pub struct App {
     /// The first entry the list is drawn from, kept between frames so moving
     /// the selection only scrolls the list once it reaches an edge.
     pub list_offset: usize,
+    /// The list is drawn narrow, leaving the output the room.
+    pub narrow: bool,
     /// Where the list's rows were last drawn, so a click can land on one.
     pub list_area: ratatui::layout::Rect,
     /// The newest warning the run raised, shown as a banner over everything.
@@ -296,6 +315,7 @@ impl App {
             scroll: None,
             seen_rows: None,
             list_offset: 0,
+            narrow: false,
             list_area: Default::default(),
             banner: None,
             dry_run,
@@ -351,19 +371,30 @@ impl App {
 
     fn resort(&mut self) {
         let mut order: Vec<usize> = (0..self.steps.len()).collect();
-        if self.sort == SortOrder::Name {
-            order.sort_by(|&a, &b| self.steps[a].name.cmp(&self.steps[b].name));
+        let steps = &self.steps;
+        match self.sort {
+            SortOrder::Run => {}
+            SortOrder::Name => order.sort_by_key(|&i| &steps[i].name),
+            SortOrder::NameCompletedLast => {
+                order.sort_by_key(|&i| (steps[i].status.is_complete(), &steps[i].name))
+            }
         }
         self.order = order;
     }
 
-    /// Switch between run order and by name, keeping the same step selected.
+    /// Go on to the next sort order, keeping the same step selected.
     pub fn toggle_sort(&mut self) {
-        let current = self.selected.checked_sub(1).map(|i| self.order[i]);
         self.sort = match self.sort {
             SortOrder::Run => SortOrder::Name,
-            SortOrder::Name => SortOrder::Run,
+            SortOrder::Name => SortOrder::NameCompletedLast,
+            SortOrder::NameCompletedLast => SortOrder::Run,
         };
+        self.resort_in_place();
+    }
+
+    /// Sort the list again with the selection following its step.
+    fn resort_in_place(&mut self) {
+        let current = self.selected.checked_sub(1).map(|i| self.order[i]);
         self.resort();
         if let Some(step) = current {
             self.selected = 1 + self.order.iter().position(|&i| i == step).unwrap_or(0);
@@ -376,6 +407,21 @@ impl App {
     }
 
     pub fn apply_update(&mut self, update: ProgressUpdate) {
+        self.keeping_order(|app| app.apply(update));
+    }
+
+    /// Make a change, and move any step it completed (or started over) to
+    /// where the sort order now puts it.
+    fn keeping_order(&mut self, change: impl FnOnce(&mut Self)) {
+        let complete = |app: &Self| app.steps.iter().filter(|s| s.status.is_complete()).count();
+        let before = complete(self);
+        change(self);
+        if self.sort == SortOrder::NameCompletedLast && complete(self) != before {
+            self.resort_in_place();
+        }
+    }
+
+    fn apply(&mut self, update: ProgressUpdate) {
         self.reran.observe(&update);
         match update {
             ProgressUpdate::Started(_) => {}
@@ -578,6 +624,10 @@ impl App {
     /// The run's channel closed: nothing more is coming. Whatever never
     /// started never will — and on a run that succeeded, wasn't needed to.
     pub fn finish(&mut self) {
+        self.keeping_order(Self::settle);
+    }
+
+    fn settle(&mut self) {
         self.finished = true;
         self.run
             .took
@@ -1039,8 +1089,38 @@ mod tests {
         app.select_next();
         assert_eq!(app.selected_step().unwrap().name, "test");
         app.toggle_sort();
+        app.toggle_sort();
+        assert_eq!(app.sort, SortOrder::Run);
         assert_eq!(app.listed(2).name, "lint");
         assert_eq!(app.selected_step().unwrap().name, "test");
+    }
+
+    #[test]
+    fn completed_steps_sink_as_they_finish_and_failures_do_not() {
+        let names =
+            |app: &App| -> Vec<String> { (0..3).map(|i| app.listed(i).name.clone()).collect() };
+        let mut app = app(); // compile, test, lint
+        app.toggle_sort();
+        app.toggle_sort();
+        assert_eq!(app.sort, SortOrder::NameCompletedLast);
+        assert_eq!(names(&app), ["compile", "lint", "test"]);
+
+        app.select_first();
+        app.select_next();
+        app.scroll_up(4);
+        app.apply_update(started("compile"));
+        assert_eq!(names(&app), ["compile", "lint", "test"]);
+        app.apply_update(finished("compile", true));
+        assert_eq!(names(&app), ["lint", "test", "compile"]);
+        assert_eq!(app.selected_step().unwrap().name, "compile");
+        assert_eq!(app.scroll, Some(4), "the output being read stays put");
+
+        app.apply_update(started("lint"));
+        app.apply_update(finished("lint", false));
+        assert_eq!(names(&app), ["lint", "test", "compile"]);
+        app.apply_update(started("test"));
+        app.apply_update(finished("test", true));
+        assert_eq!(names(&app), ["lint", "compile", "test"]);
     }
 
     #[test]

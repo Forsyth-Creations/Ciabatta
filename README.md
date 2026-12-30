@@ -292,7 +292,9 @@ ciabatta build` is `ciabatta build --only api`, as long as that package
 - `--tui` — run inside the live terminal UI (`--viz tui`): steps on the left
   with a status emoji each, the selected one's output on the right. Arrow keys
   pick a step (or click one), the mouse wheel scrolls its output (scrolling up holds the view
-  still; scroll to the bottom or press `f` to follow again), `s` sorts by name.
+  still; scroll to the bottom or press `f` to follow again), `s` cycles
+  the order: run order, by name, or by name with completed steps last. `w`
+  narrows the step list to give the output more room.
 - `--no-tui` — plain progress, whatever `CIABATTA_VIZ` says (`--viz terminal`).
 - `--gui` — watch the graph run live in a browser instead of the terminal
   (`--viz gui`).

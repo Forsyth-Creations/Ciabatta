@@ -1,14 +1,16 @@
 //! `--authoritative`: run each step against only what it declared it reads.
 //!
 //! Ciabatta's cache is built on a promise the config file makes and nothing
-//! checks: that `cache.inputs` lists every file a build reads. The comment in
+//! checks: that `cache.inputs` and `needs` cover every file a build reads. The comment in
 //! every scaffolded config says so — "a build that reads a file not listed here
 //! will be handed a stale result" — and it is true, but the day you find out is
 //! the day a colleague's build produces something yours doesn't, from the same
 //! commit, and neither of you can reproduce it.
 //!
 //! This is the check. Each step is run in a directory containing its declared
-//! inputs and nothing else, laid out exactly as the project root is, so paths
+//! inputs, the declared outputs of the steps it `needs` — the two sets of files
+//! its cache key is made of — and nothing else, laid out exactly as the project
+//! root is, so paths
 //! that reach sideways (`../schemas/*.json`) or write upward
 //! (`../dist/thing.vsix`) land where they would have. A step that reads
 //! something it never declared doesn't find it, and fails — loudly, now, with
@@ -131,9 +133,14 @@ impl Isolation {
         step: &RunStep,
         values: &HashMap<String, String>,
     ) -> Result<Option<Sandbox>> {
-        let Some(declared) = self.steps.get(&step.name) else {
+        let values = values.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let Some(declared) = self.steps.get_mut(&step.name) else {
             return Ok(None);
         };
+        // Kept for the steps that need this one, which look its outputs up
+        // later, and under its environment rather than their own.
+        declared.config = declared.config.clone().with_values(&values);
+        let declared = &self.steps[&step.name];
         if declared.config.inputs.is_empty() {
             self.unverified.push(step.name.clone());
             return Ok(None);
@@ -143,10 +150,7 @@ impl Isolation {
         // `inputs` reach broadly (`.`, `**/*`) would otherwise copy the last
         // sandbox into the next one, and each run would cost more than the one
         // before it.
-        let mut config = declared
-            .config
-            .clone()
-            .with_values(&values.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+        let mut config = declared.config.clone();
         config.exclude.push(SANDBOX_DIR.to_string());
 
         let root = self.sandboxes.join(sanitize(&step.name));
@@ -203,6 +207,7 @@ impl Isolation {
         }
 
         let linked = self.link_ambient(&root)?;
+        let upstream = self.stage_upstream(step, &root)?;
 
         Ok(Some(Sandbox {
             root,
@@ -211,8 +216,37 @@ impl Isolation {
             real: declared.dir.clone(),
             config,
             staged: copied,
+            upstream,
             linked,
         }))
+    }
+
+    /// Copy in what the steps this one needs produced: their declared outputs,
+    /// which its cache key covers just as it does its inputs.
+    ///
+    /// Direct needs only, again as the key has it: reading the output of a step
+    /// further up is a dependency nobody declared. After the links, and never
+    /// over a file already there — which may be the real one, seen through one.
+    fn stage_upstream(&self, step: &RunStep, sandbox: &Path) -> Result<usize> {
+        let mut staged = 0usize;
+        for need in step.needs.iter().filter_map(|name| self.steps.get(name)) {
+            let rel = need.dir.strip_prefix(&self.root).unwrap_or(Path::new(""));
+            for output in need.config.list_outputs(&need.dir)? {
+                let from = need.dir.join(&output.path);
+                let to = sandbox.join(rel).join(&output.path);
+                if to.exists() || !within(sandbox, &to) {
+                    continue;
+                }
+                if let Some(parent) = to.parent() {
+                    std::fs::create_dir_all(parent)
+                        .with_context(|| format!("Failed to create {}", parent.display()))?;
+                }
+                std::fs::copy(&from, &to)
+                    .with_context(|| format!("Failed to stage {}", from.display()))?;
+                staged += 1;
+            }
+        }
+        Ok(staged)
     }
 
     /// Symlink the `--sandbox-also` paths into a sandbox, mirroring where they
@@ -334,6 +368,8 @@ pub struct Sandbox {
     config: CacheConfig,
     /// How many declared input files were staged.
     pub staged: usize,
+    /// How many files the steps it needs had produced were staged.
+    pub upstream: usize,
     /// How many `--sandbox-also` paths were linked in. Reported separately
     /// because they are exactly the part this run does *not* vouch for.
     pub linked: usize,
@@ -551,6 +587,93 @@ mod tests {
         assert!(sandbox.cwd.join("../../shared.txt").is_file());
         assert!(prepare(1).unwrap().expect("sandboxed").cwd.is_dir());
         assert!(prepare(2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// What a needed step built is there without asking, as the cache key has
+    /// it. What a step further up built isn't: that `needs` was never written.
+    #[test]
+    fn the_outputs_of_needed_steps_are_staged_and_no_others() {
+        struct ByName(PathBuf);
+        impl StepContext for ByName {
+            fn cache_config(&self, step: &RunStep) -> CacheConfig {
+                CacheConfig {
+                    // `first` declares no inputs, so it is never sandboxed
+                    // itself. Its output still counts.
+                    inputs: match step.name.as_str() {
+                        "first" => vec![],
+                        _ => vec!["src.txt".into()],
+                    },
+                    outputs: vec![format!("out/{}.txt", step.name)],
+                    ..Default::default()
+                }
+            }
+            fn dir(&self, _step: &RunStep) -> PathBuf {
+                self.0.clone()
+            }
+            fn member(&self, _step: &RunStep) -> Option<String> {
+                None
+            }
+            fn workspace(&self, _step: &RunStep) -> String {
+                ".".to_string()
+            }
+        }
+
+        let root = scratch("upstream");
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        for file in [
+            "src.txt",
+            "out/first.txt",
+            "out/second.txt",
+            "out/stray.txt",
+        ] {
+            std::fs::write(root.join(file), file).unwrap();
+        }
+        let mut steps = vec![step("first"), step("second"), step("third")];
+        steps[1].needs = vec!["first".into()];
+        steps[2].needs = vec!["second".into()];
+
+        let mut isolation = Isolation::plan(&root, &steps, &ByName(root.clone()), &[]);
+        assert!(
+            isolation
+                .prepare(&steps[0], &HashMap::new())
+                .unwrap()
+                .is_none()
+        );
+        let second = isolation
+            .prepare(&steps[1], &HashMap::new())
+            .unwrap()
+            .unwrap();
+        assert_eq!((second.staged, second.upstream), (1, 1));
+        assert!(second.cwd.join("out/first.txt").is_file());
+        assert!(!second.cwd.join("out/stray.txt").exists());
+
+        let third = isolation
+            .prepare(&steps[2], &HashMap::new())
+            .unwrap()
+            .unwrap();
+        assert!(third.cwd.join("out/second.txt").is_file());
+        assert!(!third.cwd.join("out/first.txt").exists());
+        // A copy: a step that scribbles on it doesn't touch the real one.
+        std::fs::write(third.cwd.join("out/second.txt"), "scribble").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("out/second.txt")).unwrap(),
+            "out/second.txt"
+        );
+
+        // Named in `--sandbox-also` too, as runs before this had to: the link
+        // wins, and nothing is copied through it.
+        #[cfg(unix)]
+        {
+            let also = ["out".to_string()];
+            let mut linked = Isolation::plan(&root, &steps, &ByName(root.clone()), &also);
+            let second = linked.prepare(&steps[1], &HashMap::new()).unwrap().unwrap();
+            assert_eq!((second.linked, second.upstream), (1, 0));
+            assert_eq!(
+                std::fs::read_to_string(root.join("out/first.txt")).unwrap(),
+                "out/first.txt"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

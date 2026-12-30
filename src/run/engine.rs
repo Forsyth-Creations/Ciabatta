@@ -298,7 +298,8 @@ pub async fn execute(
                         .send(ProgressUpdate::Log(
                             name.to_string(),
                             "authoritative: every step runs against only its declared \
-                             cache.inputs, and the cache is bypassed so none is skipped"
+                             cache.inputs and what the steps it needs produced, and the \
+                             cache is bypassed so none is skipped"
                                 .to_string(),
                         ))
                         .await;
@@ -879,20 +880,25 @@ async fn run_dag(
                 }
                 if let Some(sandbox) = sandbox.as_ref() {
                     let _ = tx
-                        .send(ProgressUpdate::Log(
-                            workflow.to_string(),
-                            match sandbox.linked {
-                                0 => format!(
-                                    "{}: isolated with {} declared input file(s)",
-                                    step.name, sandbox.staged
-                                ),
-                                linked => format!(
-                                    "{}: isolated with {} declared input file(s), plus {} \
-                                     unvouched-for path(s) from --sandbox-also",
-                                    step.name, sandbox.staged, linked
-                                ),
-                            },
-                        ))
+                        .send(ProgressUpdate::Log(workflow.to_string(), {
+                            let mut line = format!(
+                                "{}: isolated with {} declared input file(s)",
+                                step.name, sandbox.staged
+                            );
+                            if sandbox.upstream > 0 {
+                                line.push_str(&format!(
+                                    ", {} file(s) from the steps it needs",
+                                    sandbox.upstream
+                                ));
+                            }
+                            if sandbox.linked > 0 {
+                                line.push_str(&format!(
+                                    ", plus {} unvouched-for path(s) from --sandbox-also",
+                                    sandbox.linked
+                                ));
+                            }
+                            line
+                        }))
                         .await;
                 }
 

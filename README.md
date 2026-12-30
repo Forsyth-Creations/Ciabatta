@@ -1504,7 +1504,8 @@ ciabatta build --authoritative
 ```
 
 Every step runs in its own directory containing the files it declared under
-`cache.inputs` and nothing else, laid out the way the project root is — so a
+`cache.inputs`, the declared outputs of the steps it `needs`, and nothing else,
+laid out the way the project root is — so a
 path that reaches sideways (`../schemas/*.json`) or writes upward
 (`../dist/thing.vsix`) still resolves. A step that reads something it never
 declared doesn't find it and fails, right now, instead of being handed a stale
@@ -1531,9 +1532,6 @@ ciabatta build --authoritative \
   --sandbox-also node_modules --sandbox-also .yarn \
   --sandbox-also package.json --sandbox-also yarn.lock --sandbox-also .yarnrc.yml
 ```
-
-The same goes for what an earlier step built: a step that reads the output of one
-it `needs` wants that directory named too, as in `--sandbox-also target`.
 
 Those paths are symlinked rather than copied, and everything they cover is
 explicitly outside what the run vouches for. That it's a flag rather than a

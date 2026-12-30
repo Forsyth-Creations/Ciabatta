@@ -47,7 +47,7 @@ impl StepStatus {
             StepStatus::Pending => "⏳",
             StepStatus::Checking => "🔍",
             StepStatus::Restoring => "📥",
-            StepStatus::Running => "🏃",
+            StepStatus::Running => "🔄",
             StepStatus::Asking => "❓",
             StepStatus::Succeeded => "✅",
             StepStatus::Cached => "📦",
@@ -100,6 +100,19 @@ impl StepStatus {
         matches!(
             self,
             StepStatus::Checking | StepStatus::Restoring | StepStatus::Running | StepStatus::Asking
+        )
+    }
+
+    /// Over with, and nothing about it to look into. A failure or a warning
+    /// isn't, nor is a step the run never got to.
+    pub fn is_complete(self) -> bool {
+        matches!(
+            self,
+            StepStatus::Succeeded
+                | StepStatus::Cached
+                | StepStatus::Carried
+                | StepStatus::Skipped
+                | StepStatus::NotNeeded
         )
     }
 }
@@ -203,6 +216,9 @@ pub enum SortOrder {
     Run,
     /// Alphabetical, so a step is quick to find in a big monorepo.
     Name,
+    /// Alphabetical, with completed steps moved below the rest as they finish,
+    /// so what is left to watch stays at the top.
+    NameCompletedLast,
 }
 
 impl SortOrder {
@@ -210,6 +226,7 @@ impl SortOrder {
         match self {
             SortOrder::Run => "run order",
             SortOrder::Name => "by name",
+            SortOrder::NameCompletedLast => "by name, done last",
         }
     }
 }
@@ -233,6 +250,10 @@ pub struct App {
     /// The first entry the list is drawn from, kept between frames so moving
     /// the selection only scrolls the list once it reaches an edge.
     pub list_offset: usize,
+    /// The list is drawn narrow, leaving the output the room.
+    pub narrow: bool,
+    /// Where the list's rows were last drawn, so a click can land on one.
+    pub list_area: ratatui::layout::Rect,
     /// The newest warning the run raised, shown as a banner over everything.
     pub banner: Option<String>,
     pub dry_run: bool,
@@ -258,6 +279,8 @@ pub struct App {
     /// What was raised in passing through [`super::note`], each once — shown
     /// in the run's log, and repeated in the summary left behind.
     pub notes: Vec<String>,
+    /// What the cache couldn't answer for, for the summary left behind.
+    pub reran: crate::run::reran::Reran,
     /// The mouse is handed back to the terminal and the pane is drawn alone,
     /// without borders, so a drag selects its text and nothing else.
     pub selecting: bool,
@@ -292,6 +315,8 @@ impl App {
             scroll: None,
             seen_rows: None,
             list_offset: 0,
+            narrow: false,
+            list_area: Default::default(),
             banner: None,
             dry_run,
             finished: false,
@@ -300,6 +325,7 @@ impl App {
             pane: Pane::Output,
             env: Vec::new(),
             notes: Vec::new(),
+            reran: Default::default(),
             selecting: false,
             selection: None,
             log_area: Default::default(),
@@ -345,19 +371,30 @@ impl App {
 
     fn resort(&mut self) {
         let mut order: Vec<usize> = (0..self.steps.len()).collect();
-        if self.sort == SortOrder::Name {
-            order.sort_by(|&a, &b| self.steps[a].name.cmp(&self.steps[b].name));
+        let steps = &self.steps;
+        match self.sort {
+            SortOrder::Run => {}
+            SortOrder::Name => order.sort_by_key(|&i| &steps[i].name),
+            SortOrder::NameCompletedLast => {
+                order.sort_by_key(|&i| (steps[i].status.is_complete(), &steps[i].name))
+            }
         }
         self.order = order;
     }
 
-    /// Switch between run order and by name, keeping the same step selected.
+    /// Go on to the next sort order, keeping the same step selected.
     pub fn toggle_sort(&mut self) {
-        let current = self.selected.checked_sub(1).map(|i| self.order[i]);
         self.sort = match self.sort {
             SortOrder::Run => SortOrder::Name,
-            SortOrder::Name => SortOrder::Run,
+            SortOrder::Name => SortOrder::NameCompletedLast,
+            SortOrder::NameCompletedLast => SortOrder::Run,
         };
+        self.resort_in_place();
+    }
+
+    /// Sort the list again with the selection following its step.
+    fn resort_in_place(&mut self) {
+        let current = self.selected.checked_sub(1).map(|i| self.order[i]);
         self.resort();
         if let Some(step) = current {
             self.selected = 1 + self.order.iter().position(|&i| i == step).unwrap_or(0);
@@ -370,6 +407,22 @@ impl App {
     }
 
     pub fn apply_update(&mut self, update: ProgressUpdate) {
+        self.keeping_order(|app| app.apply(update));
+    }
+
+    /// Make a change, and move any step it completed (or started over) to
+    /// where the sort order now puts it.
+    fn keeping_order(&mut self, change: impl FnOnce(&mut Self)) {
+        let complete = |app: &Self| app.steps.iter().filter(|s| s.status.is_complete()).count();
+        let before = complete(self);
+        change(self);
+        if self.sort == SortOrder::NameCompletedLast && complete(self) != before {
+            self.resort_in_place();
+        }
+    }
+
+    fn apply(&mut self, update: ProgressUpdate) {
+        self.reran.observe(&update);
         match update {
             ProgressUpdate::Started(_) => {}
             ProgressUpdate::StageStarted { stage, .. } => {
@@ -571,6 +624,10 @@ impl App {
     /// The run's channel closed: nothing more is coming. Whatever never
     /// started never will — and on a run that succeeded, wasn't needed to.
     pub fn finish(&mut self) {
+        self.keeping_order(Self::settle);
+    }
+
+    fn settle(&mut self) {
         self.finished = true;
         self.run
             .took
@@ -755,12 +812,14 @@ impl App {
         }
     }
 
+    /// Move down the list; past the bottom is the top again.
     pub fn select_next(&mut self) {
-        self.select(self.selected + 1);
+        self.select((self.selected + 1) % self.entries());
     }
 
+    /// Move up the list; past the top is the bottom.
     pub fn select_prev(&mut self) {
-        self.select(self.selected.saturating_sub(1));
+        self.select(self.selected.checked_sub(1).unwrap_or(self.entries() - 1));
     }
 
     pub fn select_first(&mut self) {
@@ -769,6 +828,21 @@ impl App {
 
     pub fn select_last(&mut self) {
         self.select(self.entries() - 1);
+    }
+
+    /// Select the entry drawn at a clicked spot. False when there isn't one
+    /// there, and the click is somebody else's.
+    pub fn click_entry(&mut self, column: u16, row: u16) -> bool {
+        let at = ratatui::layout::Position::new(column, row);
+        if !self.list_area.contains(at) {
+            return false;
+        }
+        let index = self.list_offset + usize::from(row - self.list_area.y);
+        if index >= self.entries() {
+            return false;
+        }
+        self.select(index);
+        true
     }
 
     /// Jump to the next step after the selection that failed, wrapping round —
@@ -825,20 +899,34 @@ fn is_not_run(reason: &str) -> bool {
     reason.starts_with("not started") || reason.starts_with("blocked by")
 }
 
-/// A line as a terminal would have left it: escape sequences a tool sent
-/// anyway (colour is off for the TUI, but not every tool asks) are dropped, and
+static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
+        .expect("valid regex")
+});
+
+/// `line` without its colours, or any other escape.
+pub(super) fn plain(line: &str) -> std::borrow::Cow<'_, str> {
+    ESCAPES.replace_all(line, "")
+}
+
+/// A line as a terminal would have left it: colours stay, for the pane to draw;
+/// any other escape sequence — a cursor move, a window title — is dropped, and
 /// a progress bar redrawn with `\r` keeps only its last state.
 fn clean(line: &str) -> String {
-    static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
-            .expect("valid regex")
-    });
     let last = line
         .trim_end_matches('\r')
         .rsplit('\r')
         .next()
         .unwrap_or("");
-    ESCAPES.replace_all(last, "").replace('\t', "    ")
+    ESCAPES
+        .replace_all(last, |found: &regex::Captures| {
+            let escape = &found[0];
+            match escape.starts_with("\x1b[") && escape.ends_with('m') {
+                true => escape.to_string(),
+                false => String::new(),
+            }
+        })
+        .replace('\t', "    ")
 }
 
 fn clock() -> String {
@@ -909,7 +997,15 @@ mod tests {
 
     #[test]
     fn escapes_and_redrawn_progress_are_cleaned_up() {
-        assert_eq!(clean("\x1b[1;32mok\x1b[0m done"), "ok done");
+        assert_eq!(
+            clean("\x1b[2K\x1b[1;32mok\x1b[0m done\x1b]0;title\x07"),
+            "\x1b[1;32mok\x1b[0m done",
+            "the colours stay, and nothing else does"
+        );
+        assert_eq!(
+            plain("\x1b[1;32mok\x1b[0m \x1b[38:2::1:2:3mdone"),
+            "ok done"
+        );
         assert_eq!(clean("10%\r50%\r100%"), "100%");
         assert_eq!(clean("a\tb"), "a    b");
     }
@@ -960,6 +1056,8 @@ mod tests {
         app.select_last();
         assert_eq!(app.selected_step().unwrap().name, "lint");
         app.select_next();
+        assert!(app.selected_step().is_none(), "past the bottom is the top");
+        app.select_prev();
         assert_eq!(app.selected_step().unwrap().name, "lint");
         app.select_first();
         assert!(app.selected_step().is_none());
@@ -1013,8 +1111,38 @@ mod tests {
         app.select_next();
         assert_eq!(app.selected_step().unwrap().name, "test");
         app.toggle_sort();
+        app.toggle_sort();
+        assert_eq!(app.sort, SortOrder::Run);
         assert_eq!(app.listed(2).name, "lint");
         assert_eq!(app.selected_step().unwrap().name, "test");
+    }
+
+    #[test]
+    fn completed_steps_sink_as_they_finish_and_failures_do_not() {
+        let names =
+            |app: &App| -> Vec<String> { (0..3).map(|i| app.listed(i).name.clone()).collect() };
+        let mut app = app(); // compile, test, lint
+        app.toggle_sort();
+        app.toggle_sort();
+        assert_eq!(app.sort, SortOrder::NameCompletedLast);
+        assert_eq!(names(&app), ["compile", "lint", "test"]);
+
+        app.select_first();
+        app.select_next();
+        app.scroll_up(4);
+        app.apply_update(started("compile"));
+        assert_eq!(names(&app), ["compile", "lint", "test"]);
+        app.apply_update(finished("compile", true));
+        assert_eq!(names(&app), ["lint", "test", "compile"]);
+        assert_eq!(app.selected_step().unwrap().name, "compile");
+        assert_eq!(app.scroll, Some(4), "the output being read stays put");
+
+        app.apply_update(started("lint"));
+        app.apply_update(finished("lint", false));
+        assert_eq!(names(&app), ["lint", "test", "compile"]);
+        app.apply_update(started("test"));
+        app.apply_update(finished("test", true));
+        assert_eq!(names(&app), ["lint", "compile", "test"]);
     }
 
     #[test]

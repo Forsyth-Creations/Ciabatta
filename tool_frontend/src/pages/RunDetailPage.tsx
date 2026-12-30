@@ -36,6 +36,9 @@ import { useProjectContext } from "../state/project";
 import ArrowDropDownIcon from "@mui/icons-material/ArrowDropDown";
 import LayersIcon from "@mui/icons-material/Layers";
 import SearchIcon from "@mui/icons-material/Search";
+import ClearIcon from "@mui/icons-material/Clear";
+import NextIcon from "@mui/icons-material/KeyboardArrowDown";
+import PreviousIcon from "@mui/icons-material/KeyboardArrowUp";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import FolderOpenIcon from "@mui/icons-material/FolderOpen";
 import ManageSearchIcon from "@mui/icons-material/ManageSearch";
@@ -101,6 +104,7 @@ import {
 import {
   GraphCanvas,
   ROUTED_EDGE,
+  bandNodes,
   STEP_LAYOUT,
   STEP_LINE,
   STEP_NODE_WIDTH,
@@ -128,6 +132,7 @@ import {
   cacheTone,
   wasReused,
 } from "../components/CacheReport";
+import { useGraphSwitch } from "../state/graphView";
 import { useInspectMode } from "../state/inspect";
 import { CacheKeyFilesView } from "../components/CacheKeyFiles";
 import { CACHE_FILES_ANCHOR, ShortList } from "../components/ShortList";
@@ -349,10 +354,16 @@ interface Focus {
   id: string | null;
   /** Whether a node stays lit: the focused node itself, and what it reaches. */
   lit: (id: string) => boolean;
+  /** Whether a node is ringed: the focused one, or each one a search found. */
+  ringed: (id: string) => boolean;
 }
 
 /** No focus: every node is lit, which is the graph's resting state. */
-const NO_FOCUS: Focus = { id: null, lit: () => true };
+const NO_FOCUS: Focus = {
+  id: null,
+  lit: () => true,
+  ringed: () => false,
+};
 
 /**
  * "started 14:03:20 · finished 14:03:22" — for a tooltip on something whose
@@ -685,65 +696,120 @@ function WorkflowPanel({
   const theme = useTheme();
   const choose = useChoose(runId);
   const { on: inspect } = useInspectMode();
-  const [showOrder, setShowOrder] = useState(false);
+  const [showOrder, setShowOrder] = useGraphSwitch("order", false);
   // Variables are dependencies, so the graph draws them like every other
   // dependency. The toggle is for the graphs where they'd crowd out the steps.
-  const [showEnv, setShowEnv] = useState(true);
+  const [showEnv, setShowEnv] = useGraphSwitch("environment", true);
   // Files are the other two dependencies — what a target reads, and what it
   // writes. Off by default: on a monorepo graph they double the node count, and
   // unlike variables they're only what you want when the question is caching.
-  const [showFiles, setShowFiles] = useState(false);
+  const [showFiles, setShowFiles] = useGraphSwitch("files", false);
   // The dependency node the graph is focused on — a variable, a set of inputs,
   // or a step's outputs. Held as a node id so all three focus the same way.
   const [focused, setFocused] = useState<string | null>(null);
   // A workflow file's steps stacked into one node. On by default: it's what
   // keeps a monorepo graph a graph of packages rather than of every command.
-  const [stacked, setStacked] = useState(true);
+  const [stacked, setStacked] = useGraphSwitch("stack", true);
   // The step each stack was last turned to, by stack key.
   const [chosen, setChosen] = useState<Record<string, string>>({});
+  // One row of the graph per sub-workspace.
+  const [byWorkspace, setByWorkspace] = useGraphSwitch("by-workspace", false);
+  // Leave out every step that was skipped, reused or never reached.
+  const [onlyRan, setOnlyRan] = useGraphSwitch("only-ran", false);
+  const [search, setSearch] = useState("");
+  // Which of the search's matches the view is on.
+  const [matchIndex, setMatchIndex] = useState(0);
+
+  // What the graph draws. The rest of the page keeps to `workflow`: a step
+  // hidden here still has logs, and still says why it was skipped.
+  const view = useMemo(
+    () => (onlyRan ? ranOnly(workflow) : workflow),
+    [onlyRan, workflow],
+  );
 
   // Fold the same workflow of several packages too. Until it's switched by
   // hand, the size of the graph decides.
-  const [byPhaseChoice, setByPhase] = useState<boolean | null>(null);
+  const [byPhaseChoice, setByPhase] = useGraphSwitch("fold-phases", null);
   const large = useMemo(() => {
-    const { of } = workflowStacks(workflow, {}, null, false);
-    const drawn = new Set(workflow.steps.map((s) => of.get(s.name) ?? s.name));
+    const { of } = workflowStacks(view, {}, null, false);
+    const drawn = new Set(view.steps.map((s) => of.get(s.name) ?? s.name));
     return drawn.size > PHASE_FOLD_LIMIT;
-  }, [workflow]);
-  const byPhase = stacked && (byPhaseChoice ?? large);
+  }, [view]);
+  // A folded phase is several packages in one node, which has no one row.
+  const byPhase = stacked && !byWorkspace && (byPhaseChoice ?? large);
+
+  // The variables the graph would draw, and whether there are enough of them
+  // to be drawn as their groups — which have a search of their own.
+  const drawnVariables = view.env.vars.filter((v) => v.steps.length > 0);
+  const grouped = showEnv && drawnVariables.length > ENV_GROUP_LIMIT;
+
+  // Every node the search names, in the graph's own order.
+  const matches = useMemo(() => {
+    const terms = search.toLowerCase().split(/\s+/).filter(Boolean);
+    if (terms.length === 0) return [];
+    const hit = (name: string) =>
+      terms.every((term) => name.toLowerCase().includes(term));
+    return [
+      ...view.steps.filter((s) => hit(s.name)).map((s) => s.name),
+      ...(showEnv && !grouped
+        ? view.env.vars
+            .filter((v) => v.steps.length > 0 && hit(v.key))
+            .map((v) => envNodeId(v.key))
+        : []),
+    ];
+  }, [view, search, showEnv, grouped]);
+  const match =
+    matches.length > 0 ? matches[matchIndex % matches.length] : null;
 
   const stacks = useMemo(
     () =>
       stacked
-        ? workflowStacks(workflow, chosen, selectedStep, byPhase)
+        ? workflowStacks(view, chosen, selectedStep, byPhase, match, matches)
         : NO_STACKS,
-    [stacked, workflow, chosen, selectedStep, byPhase],
+    [stacked, view, chosen, selectedStep, byPhase, match, matches],
   );
   const pickInStack = (stack: string, name: string) => {
     setChosen((current) => ({ ...current, [stack]: name }));
     setFocused(name);
     onSelectStep(name);
   };
-  // The variables the graph would draw, and whether there are enough of them
-  // to be drawn as their groups — the search is for exactly that case.
-  const drawnVariables = workflow.env.vars.filter((v) => v.steps.length > 0);
-  const grouped = showEnv && drawnVariables.length > ENV_GROUP_LIMIT;
+  // A focused step the graph isn't drawing would dim everything it is.
+  const focusedHere =
+    focused === null ||
+    isDependencyNode(focused) ||
+    stackKeyOf(focused) !== null ||
+    view.steps.some((s) => s.name === focused)
+      ? focused
+      : null;
 
   const { nodes, edges } = useMemo(
     () =>
       buildFlow(
-        workflow,
+        view,
         theme,
         showOrder,
         showEnv,
         showFiles,
-        focused,
+        focusedHere,
         inspect,
         stacks,
         pickInStack,
+        byWorkspace,
+        matches,
       ),
     // `pickInStack` only closes over setters and `onSelectStep`, which are stable.
-    [workflow, theme, showOrder, showEnv, showFiles, focused, inspect, stacks],
+    [
+      view,
+      theme,
+      showOrder,
+      showEnv,
+      showFiles,
+      focusedHere,
+      inspect,
+      stacks,
+      byWorkspace,
+      matches,
+    ],
   );
   const step = workflow.steps.find((s) => s.name === selectedStep);
   // Ticks only while the workflow is running, so a running phase or step
@@ -859,6 +925,20 @@ function WorkflowPanel({
               body: "fill",
               actions: (
                 <>
+                  <NodeSearch
+                    value={search}
+                    onChange={(value) => {
+                      setSearch(value);
+                      setMatchIndex(0);
+                    }}
+                    count={matches.length}
+                    index={matches.length ? matchIndex % matches.length : 0}
+                    onStep={(by) =>
+                      setMatchIndex(
+                        (i) => (i + by + matches.length) % matches.length,
+                      )
+                    }
+                  />
                   {grouped && (
                     <VariableSearch
                       variables={drawnVariables}
@@ -897,6 +977,25 @@ function WorkflowPanel({
                       }}
                     />
                     <GraphToggle
+                      label="Actually ran"
+                      hint="Draw only the steps this run did the work of: nothing skipped, reused from the cache, carried over from an earlier run or not reached yet. Two steps joined through hidden ones are wired directly. During a run, steps appear as they start."
+                      checked={onlyRan}
+                      onChange={(checked) => {
+                        setOnlyRan(checked);
+                        setFocused(null);
+                      }}
+                    />
+                    <GraphToggle
+                      label="Group by workspace"
+                      hint="Sort the graph into one row per sub-workspace, by name, so what each package is running can be read across. Turns Fold phases off, since a folded phase belongs to several."
+                      checked={byWorkspace}
+                      onChange={(checked) => {
+                        setByWorkspace(checked);
+                        if (checked && focused?.startsWith("stack::"))
+                          setFocused(null);
+                      }}
+                    />
+                    <GraphToggle
                       label="Stack"
                       hint="Draw each workflow file with several steps as one node, its steps stacked like cards. The strip across the top of the stack opens a list to choose the step shown. Off draws every step on its own."
                       checked={stacked}
@@ -912,8 +1011,10 @@ function WorkflowPanel({
                       checked={byPhase}
                       onChange={(checked) => {
                         setByPhase(checked);
-                        if (checked) setStacked(true);
-                        else if (focused?.startsWith("stack::"))
+                        if (checked) {
+                          setStacked(true);
+                          setByWorkspace(false);
+                        } else if (focused?.startsWith("stack::"))
                           setFocused(null);
                       }}
                     />
@@ -926,30 +1027,56 @@ function WorkflowPanel({
                   </GraphViewMenu>
                 </>
               ),
-              children: (
-                <GraphCanvas
-                  nodes={nodes}
-                  edges={edges}
-                  height="100%"
-                  // Turning the environment column on and off changes the graph's
-                  // extent, so the view has to be re-fitted around it.
-                  fitKey={
-                    `${showEnv ? "env" : ""}${grouped ? "+grouped" : ""}${showFiles ? "+files" : ""}${
-                      stacked ? "+stacked" : ""
-                    }${byPhase ? "+phases" : ""}${inspect ? "+inspect" : ""}` || "steps-only"
-                  }
-                  onNodeClick={(_, node) => clickNode(node.id)}
-                  onPaneClick={() => setFocused(null)}
-                  nodeColor={(node) =>
-                    inspect && byNameHas(workflow, node.id)
-                      ? cacheTone(
-                          workflow.steps.find((s) => s.name === node.id)?.cache,
-                          theme,
-                        )
-                      : statusColor(node.data?.status as StepStatus, theme)
-                  }
-                />
-              ),
+              children:
+                view.steps.length === 0 && onlyRan ? (
+                  <Stack
+                    alignItems="center"
+                    justifyContent="center"
+                    spacing={1}
+                    sx={{ height: "100%" }}
+                  >
+                    <Typography color="text.secondary">
+                      {workflow.status === "running"
+                        ? "Nothing has run yet."
+                        : "Nothing ran: every step was skipped, reused or not reached."}
+                    </Typography>
+                    <Button size="small" onClick={() => setOnlyRan(false)}>
+                      Show every step
+                    </Button>
+                  </Stack>
+                ) : (
+                  <GraphCanvas
+                    focus={
+                      match === null
+                        ? null
+                        : stacks.of.has(match)
+                          ? stackNodeId(stacks.of.get(match)!)
+                          : match
+                    }
+                    nodes={nodes}
+                    edges={edges}
+                    height="100%"
+                    // Turning the environment column on and off changes the graph's
+                    // extent, so the view has to be re-fitted around it.
+                    fitKey={
+                      `${showEnv ? "env" : ""}${grouped ? "+grouped" : ""}${showFiles ? "+files" : ""}${
+                        stacked ? "+stacked" : ""
+                      }${byPhase ? "+phases" : ""}${byWorkspace ? "+workspaces" : ""}${onlyRan ? "+ran" : ""}${inspect ? "+inspect" : ""}` ||
+                      "steps-only"
+                    }
+                    onNodeClick={(_, node) => clickNode(node.id)}
+                    onPaneClick={() => setFocused(null)}
+                    nodeColor={(node) =>
+                      inspect && byNameHas(workflow, node.id)
+                        ? cacheTone(
+                            workflow.steps.find((s) => s.name === node.id)
+                              ?.cache,
+                            theme,
+                          )
+                        : statusColor(node.data?.status as StepStatus, theme)
+                    }
+                  />
+                ),
             },
             {
               id: "logs",
@@ -2407,6 +2534,9 @@ function buildFlow(
   inspect: boolean,
   stacks: Stacks,
   onPick: (stack: string, step: string) => void,
+  byWorkspace: boolean,
+  /** What the search found; it takes the focus's place while it has any. */
+  matches: string[],
 ): { nodes: Node[]; edges: Edge[] } {
   const byName = new Map(workflow.steps.map((s) => [s.name, s]));
 
@@ -2450,14 +2580,25 @@ function buildFlow(
           return {
             id: focused,
             lit: (id: string) => id === focused || reached.has(id),
+            ringed: (id: string) => id === focused,
           };
         })();
   // The same focus, said of what is drawn: a stack is lit when any step in it
   // is, and is the focused node when the focused step is one of its own.
-  const focus: Focus = {
-    id: stepFocus.id === null ? null : nodeOf(stepFocus.id),
-    lit: (id) => membersOf(id).some((member) => stepFocus.lit(member)),
-  };
+  const focusNode = stepFocus.id === null ? null : nodeOf(stepFocus.id);
+  const found = new Set(matches.map(nodeOf));
+  const focus: Focus =
+    found.size > 0
+      ? {
+          id: null,
+          lit: (id) => found.has(id),
+          ringed: (id) => found.has(id),
+        }
+      : {
+          id: focusNode,
+          lit: (id) => membersOf(id).some((member) => stepFocus.lit(member)),
+          ringed: (id) => id === focusNode,
+        };
 
   // Every edge between two drawn nodes, once. Edges inside a stack are the
   // file's own order and aren't drawn; two steps of one stack waiting on the
@@ -2608,7 +2749,24 @@ function buildFlow(
     ...outputEdges.map((e) => ({ ...e, group: "out" })),
   ];
 
-  const { nodes: positioned, routes } = layeredLayout(
+  // The row each node goes in: its sub-workspace's. Variables, and files read
+  // by several packages, belong to none and go above them all.
+  const rowOf = (id: string): string | undefined => {
+    if (envKeyOf(id) !== null || envGroupOf(id) !== null) return undefined;
+    const steps = groups.get(id)?.steps ?? [
+      outputStepOf(id) ?? membersOf(id)[0],
+    ];
+    const rows = new Set(
+      steps.map((name) => byName.get(name)?.workspace ?? "No workspace"),
+    );
+    return rows.size === 1 ? [...rows][0] : undefined;
+  };
+
+  const {
+    nodes: positioned,
+    routes,
+    bands,
+  } = layeredLayout(
     ids,
     layoutEdges,
     (id) =>
@@ -2641,6 +2799,7 @@ function buildFlow(
       // Background tasks sit in a row underneath rather than in a column,
       // because a column would claim they gate what follows them. They don't.
       bottom: (id) => byName.get(id)?.background ?? false,
+      band: byWorkspace ? rowOf : undefined,
       // Workflows sharing a `wave_grouping` start in the same column. A stack
       // is its workflow file, so it lines up as one.
       align: (id) => {
@@ -2658,19 +2817,21 @@ function buildFlow(
     },
   );
 
-  const nodes: Node[] = positioned.map((node) => ({
-    ...node,
-    style: nodeStyle(
-      node.id,
-      byName,
-      theme,
-      focus,
-      inspect,
-      node.data?.variable as EnvVar | undefined,
-      stacks,
-      envGroups,
-    ),
-  }));
+  const nodes: Node[] = bandNodes(bands);
+  for (const node of positioned)
+    nodes.push({
+      ...node,
+      style: nodeStyle(
+        node.id,
+        byName,
+        theme,
+        focus,
+        inspect,
+        node.data?.variable as EnvVar | undefined,
+        stacks,
+        envGroups,
+      ),
+    });
   const route = (source: string, target: string) => ({
     route: routes.get(routeKey(source, target)),
   });
@@ -2804,6 +2965,56 @@ function buildFlow(
   return { nodes, edges };
 }
 
+/** Whether this run did the step's work, rather than skipping or reusing it. */
+function actuallyRan(step: StepView): boolean {
+  return (
+    !["pending", "skipped", "restoring"].includes(step.status) &&
+    !step.carried_from &&
+    !wasReused(step.cache)
+  );
+}
+
+/**
+ * The run with only the steps that did any work. A step that waited for one
+ * through others now hidden is wired straight to it, so the order survives.
+ */
+function ranOnly(workflow: WorkflowView): WorkflowView {
+  const steps = workflow.steps.filter(actuallyRan);
+  const kept = new Set(steps.map((s) => s.name));
+  const parents = new Map<string, string[]>();
+  for (const edge of workflow.edges) {
+    if (edge.kind === "needs")
+      parents.set(edge.to, [...(parents.get(edge.to) ?? []), edge.from]);
+  }
+  const edges = workflow.edges.filter(
+    (e) => e.kind !== "needs" && kept.has(e.from) && kept.has(e.to),
+  );
+  for (const { name } of steps) {
+    const seen = new Set<string>();
+    const queue = [...(parents.get(name) ?? [])];
+    while (queue.length > 0) {
+      const parent = queue.pop()!;
+      if (seen.has(parent)) continue;
+      seen.add(parent);
+      if (kept.has(parent))
+        edges.push({ from: parent, to: name, kind: "needs" });
+      else queue.push(...(parents.get(parent) ?? []));
+    }
+  }
+  return {
+    ...workflow,
+    steps,
+    edges,
+    env: {
+      ...workflow.env,
+      vars: workflow.env.vars.map((v) => ({
+        ...v,
+        steps: v.steps.filter((step) => kept.has(step)),
+      })),
+    },
+  };
+}
+
 /**
  * Which workflow files to stack, and the step on top of each.
  *
@@ -2829,6 +3040,10 @@ function workflowStacks(
   chosen: Record<string, string>,
   selected: string | null,
   byPhase: boolean,
+  /** The step a search is on: on top of its stack, ahead of any choice. */
+  match: string | null = null,
+  /** Everything the search found: each stack shows one of its own. */
+  matches: string[] = [],
 ): Stacks {
   const fileOf = (step: StepView): string | undefined => {
     if (step.recover || step.background) return undefined;
@@ -2885,7 +3100,9 @@ function workflowStacks(
     stacks.members.set(key, names);
     for (const name of names) stacks.of.set(name, key);
     const top =
-      [selected, chosen[key]].find((name) => name && names.includes(name)) ??
+      [match, ...matches, selected, chosen[key]].find(
+        (name) => name && names.includes(name),
+      ) ??
       steps.find((s) =>
         ["running", "processing", "restoring"].includes(s.status),
       )?.name ??
@@ -2928,7 +3145,11 @@ function workflowStacks(
     }
   }
   for (const [key, steps] of files) {
-    if (steps.length > 1) stack(key, steps.map((s) => byName.get(s.name)!));
+    if (steps.length > 1)
+      stack(
+        key,
+        steps.map((s) => byName.get(s.name)!),
+      );
   }
   return stacks;
 }
@@ -2970,8 +3191,7 @@ function tally(steps: StepView[]): string {
       : statusLabel(step.status).toLowerCase();
     counts.set(word, (counts.get(word) ?? 0) + 1);
   }
-  const rank = (word: string) =>
-    ["failed", "running"].includes(word) ? 0 : 1;
+  const rank = (word: string) => (["failed", "running"].includes(word) ? 0 : 1);
   return [...counts]
     .sort(([a], [b]) => rank(a) - rank(b))
     .map(([word, count]) => `${count} ${word}`)
@@ -3128,7 +3348,7 @@ function nodeStyle(
   // The ring marks the node that was *clicked*, not everything the click lit
   // up. With a step's whole upstream chain lit, ringing all of it would say
   // every node in the chain was the subject of the question.
-  const picked = focus.id === id;
+  const picked = focus.ringed(id);
   const common = {
     background: theme.palette.background.paper,
     color: theme.palette.text.primary,
@@ -3607,6 +3827,96 @@ function StackNodeLabel({
         ))}
       </Menu>
     </Box>
+  );
+}
+
+/**
+ * Finds nodes by name: every match is ringed and the rest of the graph dimmed,
+ * and the view goes to one of them at a time. Several words must all match, so
+ * `ui build` finds `ui:build:bundle`.
+ */
+function NodeSearch({
+  value,
+  onChange,
+  count,
+  index,
+  onStep,
+}: {
+  value: string;
+  onChange: (value: string) => void;
+  count: number;
+  /** Which match the view is on. */
+  index: number;
+  onStep: (by: 1 | -1) => void;
+}) {
+  const searching = value.trim() !== "";
+  return (
+    <TextField
+      size="small"
+      placeholder="Find a node"
+      value={value}
+      onChange={(event) => onChange(event.target.value)}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" && count > 0) onStep(event.shiftKey ? -1 : 1);
+        if (event.key === "Escape") onChange("");
+      }}
+      inputProps={{ "aria-label": "Find a node in the graph by name" }}
+      InputProps={{
+        startAdornment: (
+          <InputAdornment position="start">
+            <SearchIcon sx={{ fontSize: 16 }} />
+          </InputAdornment>
+        ),
+        endAdornment: searching && (
+          <InputAdornment position="end">
+            <Typography
+              variant="caption"
+              color={count ? "text.secondary" : "error"}
+              role="status"
+              sx={{ whiteSpace: "nowrap" }}
+            >
+              {count ? `${index + 1}/${count}` : "none"}
+            </Typography>
+            <IconButton
+              size="small"
+              aria-label="Previous match"
+              title="Previous match (Shift+Enter)"
+              disabled={count < 2}
+              onClick={() => onStep(-1)}
+              sx={{ p: 0 }}
+            >
+              <PreviousIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+            <IconButton
+              size="small"
+              aria-label="Next match"
+              title="Next match (Enter)"
+              disabled={count < 2}
+              onClick={() => onStep(1)}
+              sx={{ p: 0 }}
+            >
+              <NextIcon sx={{ fontSize: 16 }} />
+            </IconButton>
+            <IconButton
+              size="small"
+              aria-label="Clear the search"
+              title="Clear (Esc)"
+              onClick={() => onChange("")}
+              sx={{ p: 0 }}
+            >
+              <ClearIcon sx={{ fontSize: 14 }} />
+            </IconButton>
+          </InputAdornment>
+        ),
+      }}
+      sx={{
+        width: searching ? 230 : 150,
+        flexShrink: 1,
+        minWidth: 110,
+        "& .MuiInputBase-root": { fontSize: 12, pr: 0.75 },
+        "& .MuiInputBase-input": { py: 0.5 },
+      }}
+    />
   );
 }
 

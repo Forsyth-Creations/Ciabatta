@@ -39,6 +39,11 @@ pub fn bind_host() -> String {
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct CiabattaConfig {
+    /// The ciabatta this workspace's workflows run on, e.g. `0.12.4`. Any other
+    /// version refuses to run them. Read from the monorepo root's config only.
+    /// See [`crate::version_pin`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<SystemConfig>,
     /// The `[workspace]` table: this directory's identity as a sub-workspace of
@@ -76,6 +81,15 @@ pub struct CiabattaConfig {
     /// [`crate::workspace::bazel`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_backend: Option<crate::workspace::bazel::BuildBackend>,
+    /// Leave comments and blank lines out of what a source file contributes to
+    /// a cache key, so commenting code doesn't rebuild it. Rust, Python,
+    /// JavaScript and TypeScript; any other file is hashed as it is. Read from
+    /// the monorepo root's config only, and overridden for one workflow or step
+    /// by `sha_without_comments` in its `cache:`. See
+    /// [`crate::cache::comments`].
+    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::format::is_false")]
+    pub sha_without_comments: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]

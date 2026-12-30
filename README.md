@@ -291,8 +291,10 @@ ciabatta build` is `ciabatta build --only api`, as long as that package
   piped, in CI or nested in another run's step, runs print plain text.
 - `--tui` — run inside the live terminal UI (`--viz tui`): steps on the left
   with a status emoji each, the selected one's output on the right. Arrow keys
-  pick a step, the mouse wheel scrolls its output (scrolling up holds the view
-  still; scroll to the bottom or press `f` to follow again), `s` sorts by name.
+  pick a step (or click one), the mouse wheel scrolls its output (scrolling up holds the view
+  still; scroll to the bottom or press `f` to follow again), `s` cycles
+  the order: run order, by name, or by name with completed steps last. `w`
+  narrows the step list to give the output more room.
 - `--no-tui` — plain progress, whatever `CIABATTA_VIZ` says (`--viz terminal`).
 - `--gui` — watch the graph run live in a browser instead of the terminal
   (`--viz gui`).
@@ -1373,6 +1375,35 @@ cache:
   no_outputs: true # skipped on unchanged inputs; holds nothing back
 ```
 
+**Comments that don't rebuild.** Put this at the top of the **root**
+`ciabatta.yaml`, beside `cache:` rather than inside it, and editing a comment or
+a blank line no longer changes a cache key:
+
+```yaml
+sha_without_comments: true
+```
+
+It covers Rust, Python, JavaScript and TypeScript (JSX included). Every other
+file, any source file that doesn't parse, and any over 1 MB is hashed as it is. Strings are
+never touched, and comments that something reads still count: Rust doc comments
+(`///`, `//!`), Python docstrings, `# type:`, `# noqa`, and JavaScript comments
+holding an `@`, `eslint`, `webpack` and the like. Turning it on changes the key of
+every file with comments, so expect one rebuild.
+
+A reused build is the one from before the comment moved, so line numbers in its
+panics and stack traces, and any comments it copied into its output, are the old
+ones. A step that is *about* comments or layout, such as a formatter's check or a
+documentation build, should opt out, or it will be skipped when it had something
+to say:
+
+```yaml
+cache:
+  sha_without_comments: false # in the workflow or the step
+```
+
+**What a run rebuilt.** When a run in the terminal or the TUI ends, it lists in
+green each step that ran because the cache couldn't answer for it, and why.
+
 **Rust builds: let Cargo name the files.** Hand-listing every crate, manifest
 and `target/` artifact in a multi-crate workspace goes stale the day someone
 adds a path dependency. `cache.cargo` asks `cargo metadata --no-deps --offline`
@@ -1766,6 +1797,18 @@ The download is checked against the advertised SHA-256 before anything on disk
 is touched. The **hash** decides, not the version string — rebuild and copy a
 new binary over the same path and your team still gets updated, because what's
 advertised is the content, which is also what the client verifies.
+
+**One version for everybody.** To hold a repo to one ciabatta, name it at the
+top of the **root** `ciabatta.yaml`:
+
+```yaml
+version: 0.12.4
+```
+
+Any other version then refuses to run its workflows, from the terminal, the web
+app or an executor, and prints the command that installs the right one. The match
+is exact. `--graph` and everything else that only looks still works. Leave
+`version` out and any ciabatta will do. Versions before 0.12.4 ignore the setting.
 
 Nothing updates automatically. A build tool that swaps its own binary out from
 under a running CI job is a bad build tool; this notices, tells you, and waits

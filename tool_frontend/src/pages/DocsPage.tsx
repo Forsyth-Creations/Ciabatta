@@ -2271,6 +2271,41 @@ cache:
           existing key.
         </P>
 
+        <SubHeading>Comments that don&apos;t rebuild</SubHeading>
+        <Pre>{`# .ciabatta/ciabatta.yaml, at the repo's root
+sha_without_comments: true`}</Pre>
+        <P>
+          With <C>sha_without_comments: true</C> at the top of the root config
+          (beside <C>cache:</C>, not inside it), editing a comment or a blank
+          line doesn&apos;t change a cache key. It covers Rust, Python,
+          JavaScript and TypeScript, JSX included. Every other file, any source
+          file that doesn&apos;t parse, and any over 1 MB is hashed as it is. Turning it on
+          changes the key of every file with comments, so expect one rebuild.
+        </P>
+        <P>
+          Strings are never touched, and a comment that something reads still
+          counts: Rust doc comments (<C>{"///"}</C>, <C>{"//!"}</C>), Python
+          docstrings, <C># type:</C> and <C># noqa</C>, and JavaScript comments
+          holding an <C>@</C>, <C>eslint</C>, <C>webpack</C> and the like.
+        </P>
+        <P>
+          A reused build is the one from before the comment moved, so line
+          numbers in its panics and stack traces are the old ones, and so are
+          any comments it copied into its output. A step that is about comments
+          or layout, such as <C>cargo fmt --check</C> or a documentation build,
+          should opt out with <C>sha_without_comments: false</C> in its
+          workflow&apos;s or its own <C>cache:</C>. Otherwise it is skipped when
+          it had something to say.
+        </P>
+
+        <SubHeading>What a run rebuilt</SubHeading>
+        <P>
+          When a run in the terminal or the TUI ends, it lists in green each
+          step that ran because the cache couldn&apos;t answer for it, and why.
+          On the run page, <strong>View → Actually ran</strong> draws the same
+          thing as a graph.
+        </P>
+
         <SubHeading>What the inputs leave out</SubHeading>
         <P>
           Four rules keep a path that <C>inputs</C> matches out of the key:{" "}
@@ -2400,6 +2435,22 @@ required_env: [API_URL, DEPLOY_TOKEN] # must be set, or the run won't start`}</P
           <C>build</C>, <C>7 packages</C>), with a count of how they are going.
           Pick a package from the node&apos;s list to draw it on its own. It
           turns itself on once a graph has more than 20 nodes.
+        </P>
+        <P>
+          <strong>Find a node</strong>, above the graph, rings every node whose
+          name matches and dims the rest. Several words must all match, so{" "}
+          <C>ui build</C> finds <C>ui:build:bundle</C>. Enter and Shift+Enter
+          move between matches; Esc clears it.
+        </P>
+        <P>
+          Two more switches in the <strong>View</strong> menu:{" "}
+          <strong>Group by workspace</strong> sorts the graph into one row per
+          sub-workspace (and turns Fold phases off, since a folded phase belongs
+          to several), and <strong>Actually ran</strong> draws only the steps
+          this run did the work of: nothing skipped, reused from the cache,
+          carried over from an earlier run or not reached. Two steps joined
+          through hidden ones are wired directly. The browser remembers how
+          every switch in this menu was left, for the next run you open.
         </P>
         <P>
           Both lists key the cache. <C>required_env</C> values go in as a
@@ -3462,17 +3513,23 @@ export CIABATTA_VIZ=tui              # …or make that the default for every run
           output on the right. The top entry is the run itself, whose pane has
           every step&apos;s output interleaved.
         </P>
-        <Pre>{`⏳ waiting      🔍 checking the cache   📥 restoring     🏃 running
+        <Pre>{`⏳ waiting      🔍 checking the cache   📥 restoring     🔄 running
 ❓ asking       ✅ done                  📦 cached        ⏩ skipped
 🟡 failed as a warning                   ❌ failed        ⛔ not run
 ⚪ not needed (a recovery step nothing failed into)`}</Pre>
         <Bullets
           items={[
             <>
-              <C>↑</C>/<C>↓</C> (or <C>k</C>/<C>j</C>) move between steps;{" "}
+              <C>↑</C>/<C>↓</C> (or <C>k</C>/<C>j</C>) move between steps, wrapping
+              round at either end;{" "}
               <C>g</C>/<C>G</C> jump to the top and bottom; <C>n</C> jumps to
               the next failed step, or with none, the next one that&apos;s
-              running.
+              running. Or click a step to go straight to it.
+            </>,
+            <>
+              <strong>Output keeps its colours.</strong> Commands are told they
+              may use colour, and what they print is drawn as they coloured it.
+              Set <C>NO_COLOR</C> to turn that off.
             </>,
             <>
               <strong>The mouse wheel scrolls the output.</strong> Scrolling up
@@ -3494,7 +3551,15 @@ export CIABATTA_VIZ=tui              # …or make that the default for every run
               terminals, but takes the step list along.
             </>,
             <>
-              <C>s</C> switches the list between run order and sorted by name.
+              <C>s</C> steps through the list&apos;s orders: run order; by name;
+              and by name with completed steps last, where each one drops to the
+              bottom as it finishes. Failures and warnings stay up with what is
+              still to run.
+            </>,
+            <>
+              <C>w</C> narrows the step list to give the output more room, and
+              widens it again. Narrow, it drops the clocks and shows the end of
+              a long name.
             </>,
             <>
               <C>e</C> (or <C>Tab</C>) swaps the output pane for the{" "}
@@ -4873,6 +4938,18 @@ ciabatta remote-cache status         # hit rate, storage, retention`}</Pre>
           Nothing updates automatically. A build tool that swaps its own binary
           out from under a running CI job is a bad build tool; this notices,
           tells you, and waits to be asked.
+        </P>
+
+        <SubHeading>One version for everybody</SubHeading>
+        <Pre>{`# .ciabatta/ciabatta.yaml, at the repo's root
+version: 0.12.4`}</Pre>
+        <P>
+          Name a version at the top of the root config and any other ciabatta
+          refuses to run the repo&apos;s workflows, from the terminal, this app
+          or an executor, and says how to install the right one. The match is
+          exact. <C>--graph</C> and everything else that only looks still works.
+          Leave <C>version</C> out and any ciabatta will do. Versions before
+          0.12.4 ignore the setting.
         </P>
 
         <SubHeading>Uploading a new ciabatta to the cache</SubHeading>

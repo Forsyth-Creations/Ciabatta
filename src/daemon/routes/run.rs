@@ -572,6 +572,7 @@ async fn start(
     resume: Option<crate::run::resume::Resume>,
 ) -> RouteResult<Json<Value>> {
     let project_root = state.project_root(&payload.project)?;
+    crate::version_pin::check(&project_root).map_err(RouteError::bad_request)?;
     let config = crate::config::load_config(&project_root)?;
 
     // A workflow request compiles the monorepo graph and runs it. It also runs

@@ -26,15 +26,63 @@ import {
   type Edge,
   type Node,
   type NodeMouseHandler,
+  type NodeProps,
   type OnNodesChange,
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
+import type { Band } from "./layout";
 import { RoutedEdge } from "./RoutedEdge";
 
 /** Defined once, outside the component: react-flow warns, and re-mounts every
  *  edge, if it is handed a new object on each render. */
 const EDGE_TYPES = { routed: RoutedEdge };
+
+/** The strip behind the nodes of one band, with its name — see `bandNodes`. */
+function BandNode({ data }: NodeProps) {
+  return (
+    <Box
+      sx={{
+        width: "100%",
+        height: "100%",
+        boxSizing: "border-box",
+        border: 1,
+        borderColor: "divider",
+        borderRadius: 2,
+        bgcolor: "action.hover",
+        px: 1.75,
+        pt: 0.75,
+        fontSize: 12,
+        fontWeight: 700,
+        color: "text.secondary",
+        textAlign: "left",
+      }}
+    >
+      {String(data.name)}
+    </Box>
+  );
+}
+
+const NODE_TYPES = { band: BandNode };
+
+/**
+ * A layout's bands as nodes to draw behind the rest. Scenery: clicks and drags
+ * go through to the canvas.
+ */
+export function bandNodes(bands: Band[]): Node[] {
+  return bands.map((band) => ({
+    id: `band::${band.name}`,
+    type: "band",
+    data: { name: band.name },
+    position: { x: band.x, y: band.y },
+    width: band.width,
+    height: band.height,
+    zIndex: -1,
+    selectable: false,
+    focusable: false,
+    style: { pointerEvents: "none" },
+  }));
+}
 
 interface GraphCanvasProps {
   nodes: Node[];
@@ -219,6 +267,7 @@ export function GraphCanvas({
         nodes={sized}
         edges={edges}
         edgeTypes={EDGE_TYPES}
+        nodeTypes={NODE_TYPES}
         onNodesChange={onNodesChange}
         onNodeClick={onNodeClick}
         onPaneClick={onPaneClick}
@@ -256,7 +305,11 @@ export function GraphCanvas({
           <MiniMap
             pannable
             zoomable
-            nodeColor={nodeColor}
+            nodeColor={(node) =>
+              node.type === "band"
+                ? theme.palette.action.hover
+                : (nodeColor?.(node) ?? theme.palette.divider)
+            }
             nodeStrokeWidth={2}
             // The area outside the viewport, which react-flow washes out with a
             // near-white by default — on a dark canvas that turns the minimap

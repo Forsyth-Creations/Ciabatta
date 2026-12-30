@@ -54,6 +54,12 @@ impl StepContext for WorkspaceContext<'_> {
         let mut config = super::graph::effective(workspace_level.as_ref(), step.cache.as_ref())
             .with_step_env(step)
             .with_home(member.map(|m| m.rel.clone()));
+        // Below every `cache:` level: the repo's default, from its root config.
+        config.sha_without_comments.get_or_insert(
+            self.workspace
+                .map(|ws| ws.sha_without_comments)
+                .unwrap_or(self.config.sha_without_comments),
+        );
         // What an `assume_role` step makes is credentials, which must never
         // key or fill an entry, whatever its workflow's `cache:` says.
         if step.is_assume_role() {
@@ -1201,6 +1207,55 @@ mod tests {
         );
         // The root is not a subtree to keep out of its own inputs.
         assert_eq!(context.member(&root_step), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `sha_without_comments` at the top of the root config covers every
+    /// member's steps, and a `cache:` block overrides it.
+    #[test]
+    fn the_root_config_decides_whether_comments_count() {
+        let dir = scratch("rootcomments");
+        write(
+            &dir,
+            ".ciabatta/ciabatta.yaml",
+            "sha_without_comments: true\nworkspace:\n  name: repo\n",
+        );
+        write(
+            &dir,
+            "api/.ciabatta/ciabatta.yaml",
+            "workspace:\n  name: api\n",
+        );
+        write(
+            &dir,
+            "docs/.ciabatta/ciabatta.yaml",
+            "workspace:\n  name: docs\ncache:\n  sha_without_comments: false\n",
+        );
+        let workspace = crate::workspace::Workspace::load(&dir).unwrap();
+        // Not the root's: a run started inside a member has that member's.
+        let config = CiabattaConfig::default();
+        let context = WorkspaceContext {
+            workspace: Some(&workspace),
+            root: dir.clone(),
+            config: &config,
+        };
+        let without = |member: &str, cache: Option<CacheConfig>| {
+            context
+                .cache_config(&RunStep {
+                    name: "build".to_string(),
+                    workspace: Some(member.to_string()),
+                    cache,
+                    ..Default::default()
+                })
+                .sha_without_comments
+        };
+        assert_eq!(without("api", None), Some(true));
+        assert_eq!(without("docs", None), Some(false));
+        let fmt = CacheConfig {
+            sha_without_comments: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(without("api", Some(fmt)), Some(false));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

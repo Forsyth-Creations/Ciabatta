@@ -26,6 +26,7 @@ mod secrets;
 mod shell;
 mod todo;
 mod tui;
+mod version_pin;
 mod watch;
 mod workspace;
 
@@ -505,6 +506,12 @@ async fn cmd_workflow(
 
     let mut workflows = vec![first.clone()];
     workflows.extend(args.also.iter().cloned());
+
+    // Before the graph is compiled, which a config written for another version
+    // might not survive. `--graph` only looks, so it is let through.
+    if !args.graph {
+        version_pin::check(&cwd)?;
+    }
 
     // Inside a package that defines this workflow, the run is that package
     // (and what it needs) — as if `--only <package>` had been typed. `cd`
@@ -2417,6 +2424,7 @@ async fn run_plain(
     let mut open = true;
 
     let mut any_failed = false;
+    let mut reran = run::reran::Reran::default();
     loop {
         let update = if let Some(current) = asking.as_mut() {
             tokio::select! {
@@ -2467,6 +2475,7 @@ async fn run_plain(
             break;
         };
 
+        reran.observe(&update);
         match update {
             ProgressUpdate::InputRequested {
                 workflow,
@@ -2697,6 +2706,10 @@ async fn run_plain(
                 any_failed = true;
             }
         }
+    }
+
+    if let Some(text) = reran.render(color::enabled()) {
+        println!("\n{text}");
     }
 
     if any_failed {

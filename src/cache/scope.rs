@@ -30,6 +30,7 @@ struct Memo {
     members: HashMap<PathBuf, Vec<String>>,
     resolved: HashMap<String, Resolved>,
     hashes: HashMap<PathBuf, String>,
+    code: HashMap<PathBuf, (String, u64)>,
 }
 
 thread_local! {
@@ -124,6 +125,13 @@ pub(super) fn hash(
     compute: impl FnOnce() -> anyhow::Result<String>,
 ) -> anyhow::Result<String> {
     remembered(|m| &mut m.hashes, path, compute)
+}
+
+pub(super) fn hash_code(
+    path: PathBuf,
+    compute: impl FnOnce() -> anyhow::Result<(String, u64)>,
+) -> anyhow::Result<(String, u64)> {
+    remembered(|m| &mut m.code, path, compute)
 }
 
 #[cfg(test)]

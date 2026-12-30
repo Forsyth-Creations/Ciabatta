@@ -471,6 +471,9 @@ pub struct Workspace {
     /// The root config's `build_backend`: whether the edges between
     /// sub-workspaces come from their declarations, from Bazel, or both.
     pub build_backend: bazel::BuildBackend,
+    /// The root config's `sha_without_comments`: whether source files are
+    /// keyed on without their comments.
+    pub sha_without_comments: bool,
     /// What Bazel said, once asked — at most once per loaded workspace, and
     /// only when the graph is actually compiled. Shared by clones.
     bazel_deps: std::sync::Arc<std::sync::OnceLock<BazelAnswer>>,
@@ -537,11 +540,13 @@ impl Workspace {
         let mut env: BTreeMap<String, String> = BTreeMap::new();
         let mut root_meta = WorkspaceMeta::default();
         let mut build_backend = bazel::BuildBackend::default();
+        let mut sha_without_comments = false;
 
         for member in loaded {
             if member.rel == "." {
                 root_meta = member.meta.clone();
                 build_backend = member.config.build_backend.unwrap_or_default();
+                sha_without_comments = member.config.sha_without_comments;
             }
             // Root-level toolchain entries land first and are the ones a member
             // may then specialize, so iterate in path order and let later
@@ -566,6 +571,7 @@ impl Workspace {
             toolchain,
             env,
             build_backend,
+            sha_without_comments,
             bazel_deps: Default::default(),
         }
     }

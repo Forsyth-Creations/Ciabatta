@@ -19,6 +19,7 @@ pub mod history;
 pub mod input;
 pub mod isolate;
 pub mod release;
+pub mod reran;
 pub mod reset;
 pub mod respawn;
 pub mod resume;

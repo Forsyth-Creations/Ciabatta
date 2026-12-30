@@ -13,9 +13,8 @@
 //!
 //! * the plain runner prints child lines straight through, so escapes work —
 //!   when there is a terminal on the other end to render them;
-//! * the TUI draws them into a ratatui widget that styles lines itself and
-//!   measures their width for wrapping — escapes there are visible garbage that
-//!   also breaks the layout;
+//! * the TUI turns them into ratatui styles as it draws each line, and measures
+//!   the text without them for wrapping;
 //! * the daemon ships them to the web app, which parses SGR escapes into styled
 //!   spans (`AnsiText`) and drops the rest. That consumer renders colour and is
 //!   never a terminal, which is why "is stdout a TTY?" is the wrong question to
@@ -41,7 +40,7 @@ pub enum Consumer {
     /// This process's stdout — colour only if something is actually attached to
     /// it, so a redirected run stays greppable.
     Terminal,
-    /// The TUI, which styles and measures lines itself.
+    /// The TUI, which parses the escapes and draws them as styles.
     Tui,
     /// The web app, which parses the escapes and renders them as spans. Not a
     /// terminal, and none the less the consumer most able to show colour.
@@ -70,8 +69,7 @@ fn wanted(consumer: Consumer, no_color: bool, is_terminal: bool) -> bool {
         return false;
     }
     match consumer {
-        Consumer::Terminal => is_terminal,
-        Consumer::Tui => false,
+        Consumer::Terminal | Consumer::Tui => is_terminal,
         Consumer::Web => true,
     }
 }
@@ -163,12 +161,12 @@ mod tests {
         );
     }
 
-    /// A TUI run draws the lines itself and measures their width; escapes there
-    /// are corruption, whatever else is true.
+    /// The TUI draws the escapes it is sent as styles, so tools are asked for
+    /// them — unless the operator said not to.
     #[test]
-    fn a_view_that_cannot_render_escapes_never_gets_colour() {
-        assert!(!wanted(Consumer::Tui, false, true));
-        assert!(!wanted(Consumer::Tui, false, false));
+    fn the_tui_gets_colour_unless_told_not_to() {
+        assert!(wanted(Consumer::Tui, false, true));
+        assert!(!wanted(Consumer::Tui, true, true));
     }
 
     /// Nobody watching, or asked not to — either answer is no.

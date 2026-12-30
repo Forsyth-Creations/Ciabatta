@@ -4,7 +4,7 @@
  * one way of drawing a step, so a run looks the same wherever it is opened.
  */
 
-export { GraphCanvas } from "./GraphCanvas";
+export { GraphCanvas, bandNodes } from "./GraphCanvas";
 export { RoutedEdge, routePoints, roundedPath } from "./RoutedEdge";
 export * from "./layout";
 export {

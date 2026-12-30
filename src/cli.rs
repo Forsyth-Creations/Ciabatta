@@ -1229,7 +1229,8 @@ pub struct WorkflowArgs {
 
     /// How many steps may run at once. Steps whose dependencies are met run
     /// side by side; `-j 1` runs them one at a time, as ciabatta used to.
-    /// Defaults to `CIABATTA_JOBS`, then to the number of CPUs.
+    /// Defaults to `CIABATTA_JOBS`, then to the number of CPUs — against which
+    /// idle steps, like a dev server that is up, don't count.
     #[arg(short = 'j', long, value_name = "N")]
     pub jobs: Option<usize>,
 

@@ -1004,7 +1004,12 @@ steps:
 
 Steps whose `needs` are all satisfied **run in parallel** — every one that can
 start does, up to `--jobs` (default: `CIABATTA_JOBS`, then the CPU count), and
-the next starts as soon as one finishes. `-j 1` runs them one at a time. The
+the next starts as soon as one finishes. `-j 1` runs them one at a time.
+Against the CPU count, only steps that are working count: one that has used next
+to no CPU for three seconds, such as a dev server that is up, makes room for
+another, so a run can have more servers than the machine has cores. A step that
+only waits for work done elsewhere (a `docker build`, a deploy) makes room too.
+A limit you set with `--jobs` or `CIABATTA_JOBS` counts every running step. The
 graph is validated up front (missing edges, non-recovery `on_error` targets, and
 cycles are rejected before anything runs).
 

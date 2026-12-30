@@ -635,7 +635,7 @@ const COMMANDS: CommandGroup[] = [
           ],
           [
             "-j, --jobs N",
-            "How many steps may run at once. Defaults to CIABATTA_JOBS, then the CPU count; -j 1 runs them one at a time.",
+            "How many steps may run at once. Defaults to CIABATTA_JOBS, then the CPU count, against which idle steps (a dev server that is up) do not count; -j 1 runs them one at a time. Also works with --gui.",
           ],
           [
             "--env-profile NAME",
@@ -3641,6 +3641,11 @@ cd packages/api && ciabatta build           # same as --only api; --all for ever
               An arrow means &quot;comes after&quot;; every step whose
               dependencies are met starts at once, up to <C>--jobs</C> (the CPU
               count by default), and the next starts as soon as one finishes.
+              Against the CPU count, a step that has used next to no CPU for
+              three seconds doesn&apos;t count, so dev servers that are up make
+              room for more; nor does one that only waits for work done
+              elsewhere, like a <C>docker build</C>. A limit you set yourself
+              counts every running step.
               Edges that skip columns are routed down lanes of their own, so a
               line crossing a node never means the two are connected.
             </>,

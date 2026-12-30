@@ -1,6 +1,6 @@
 [package]
 name = "ciabatta"
-version = "0.12.6"
+version = "0.12.7"
 edition = "2024"
 description = "A command line tool for publishing artifacts to various registries"
 license = "MIT"
@@ -105,6 +105,15 @@ zip = { version = "9", default-features = false, features = ["deflate-flate2-zli
 # whatever it started. Already in the tree via tokio; named here for `killpg`.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Reading the process table, to tell which running steps are idle
+# (src/run/idle.rs). Already in the tree via tokio.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+] }
 
 [build-dependencies]
 pbjson-build = "0.9.0"

@@ -1029,6 +1029,8 @@ async fn cmd_workflow_gui(
             "force": args.force,
             "from_failed": args.from_failed,
             "start_anyway": args.start_anyway,
+            // `CIABATTA_JOBS` too: the daemon's own environment isn't this one's.
+            "jobs": runner::RunCtl { jobs: args.jobs, ..Default::default() }.fixed_jobs(),
             "respawn": args.respawn,
             // Resolved here, flags over `workspace.prefetch`, so the daemon
             // builds the same graph this terminal drew.

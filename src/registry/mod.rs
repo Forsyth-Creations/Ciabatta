@@ -684,6 +684,9 @@ pub async fn run_shell_command_opts(
         )
     })?;
 
+    // What the scheduler measures to tell a step that is working from one that
+    // is up and waiting.
+    let _following = crate::run::idle::started(child.id());
     let group = ProcessGroup::new(child.id(), kill_on_drop);
     let status = stream_child_output(child, cmd, sink).await?;
     // Reaped normally: the pid is free to be reused, so stop tracking it.

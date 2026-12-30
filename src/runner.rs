@@ -487,6 +487,8 @@ pub struct RunCtl {
     /// How many steps may run at once (`--jobs`). `None` defers to
     /// `CIABATTA_JOBS`, then to the machine's CPU count — see [`Self::jobs`].
     pub jobs: Option<usize>,
+    /// Stands in for the machine's CPU count, for the tests.
+    pub cores: Option<usize>,
     /// `--start-anyway`: start now even when the workspace's run slots are
     /// all taken (`workspace.max_concurrent_runs`), without taking one.
     pub start_anyway: bool,
@@ -501,18 +503,25 @@ impl RunCtl {
     /// How many steps may run side by side. Never zero: a limit of nothing
     /// would deadlock the scheduler rather than mean anything useful.
     pub fn jobs(&self) -> usize {
-        self.jobs
-            .or_else(|| {
-                std::env::var("CIABATTA_JOBS")
-                    .ok()
-                    .and_then(|raw| raw.trim().parse().ok())
-            })
+        self.fixed_jobs()
+            .or(self.cores)
             .unwrap_or_else(|| {
                 std::thread::available_parallelism()
                     .map(|n| n.get())
                     .unwrap_or(4)
             })
             .max(1)
+    }
+
+    /// The limit somebody chose, by `--jobs` or `CIABATTA_JOBS`. It counts
+    /// every running step. The CPU count, used when nobody chose, is there to
+    /// share out the cores, so idle steps don't count — see [`crate::run::idle`].
+    pub fn fixed_jobs(&self) -> Option<usize> {
+        self.jobs.or_else(|| {
+            std::env::var("CIABATTA_JOBS")
+                .ok()
+                .and_then(|raw| raw.trim().parse().ok())
+        })
     }
 }
 

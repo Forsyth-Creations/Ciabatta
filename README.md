@@ -457,6 +457,7 @@ Missing 1 build tool(s):
 | `retries = 2`              | Extra attempts for a flaky step. A timeout isn't retried — it's stuck, not flaky.                                                                                                                          |
 | `continue_on_error = true` | Its failure skips its dependents but doesn't stop the run.                                                                                                                                                 |
 | `warn_on_error = true`     | Its failure is reported as a **warning**: its dependents still run, and the run still succeeds. For a stage worth hearing about but not worth stopping for — a linter being phased in, an optional upload. |
+| `tty = true` | Gives the command a **terminal** to print to, not a pipe, for a tool that prints less without one: `expo start` only shows its QR code in a terminal. It still can't read keys. No effect on Windows. |
 
 A run that tolerated failures still **fails**, and reports every one of them at
 the end — tolerating a failure is not hiding it.

@@ -144,6 +144,9 @@ fn badges(step: &RunStep) -> Option<String> {
     if step.greedy {
         tags.push("greedy".to_string());
     }
+    if step.tty {
+        tags.push("tty".to_string());
+    }
     if !step.when.is_empty() || !step.skip_if.is_empty() {
         tags.push("conditional".to_string());
     }

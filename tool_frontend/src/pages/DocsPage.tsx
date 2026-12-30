@@ -2908,6 +2908,10 @@ steps:
               "greedy",
               "Run this step alone: it waits for whatever is already running to finish, and nothing else starts until it's done. See A step that runs alone.",
             ],
+            [
+              "tty",
+              "Give the command a terminal to print to, not a pipe. See A step that needs a terminal.",
+            ],
             ["on_error", "Jump to this recovery node instead of aborting."],
             ["tags / owner", "Labels and ownership for this step alone."],
             [
@@ -2953,6 +2957,24 @@ steps:
           the graph goes back to running in parallel. Background tasks keep
           running throughout: the graph never waits for them. The Workspace
           page and <C>ciabatta list</C> mark the step <em>greedy</em>.
+        </P>
+
+        <SubHeading>A step that needs a terminal</SubHeading>
+        <P>
+          A step&apos;s output goes into a pipe, and some tools print less when
+          they see one: <C>expo start</C> leaves out its QR code. With{" "}
+          <C>tty: true</C> the command gets a terminal to print to, 100 columns
+          wide, and the code shows up in the terminal view and the web app:
+        </P>
+        <Pre>{`  - name: expo
+    run: npx expo start
+    tty: true`}</Pre>
+        <P>
+          It still can&apos;t read keys, so shortcuts a tool lists don&apos;t
+          work; use <C>ciabatta input</C> to ask a question. Leave it off
+          otherwise: many tools swap plain lines for progress bars in a
+          terminal. Expo also hides the code when <C>CI</C> is set. On Windows
+          it has no effect, and the step&apos;s log says so.
         </P>
 
         <SubHeading>Publishing is a step too</SubHeading>
@@ -4329,7 +4351,9 @@ ciabatta.pause("Flip the maintenance switch, then continue")`}</Pre>
               output is a pipe, not a terminal, and some programs buffer a pipe
               in big blocks. Ciabatta sets <C>PYTHONUNBUFFERED=1</C> for Python;
               for a C program, run it as <C>stdbuf -oL cmd</C>. Many tools also
-              have a flag of their own (<C>grep --line-buffered</C>).
+              have a flag of their own (<C>grep --line-buffered</C>). A tool
+              that prints less into a pipe can have a terminal instead:{" "}
+              <C>tty: true</C>.
             </>,
             <>
               <strong>

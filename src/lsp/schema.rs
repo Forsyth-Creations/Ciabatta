@@ -178,6 +178,7 @@ fn step() -> crate::run::RunStep {
         continue_on_error: true,
         warn_on_error: true,
         greedy: true,
+        tty: true,
         kind: Some(one()),
         registry: Some(one()),
         artifact: Some(one()),

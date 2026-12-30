@@ -4801,6 +4801,9 @@ workflow name. Small packages can write them inline under `workflows:` instead
       greedy: true                          # runs alone: waits for running
                                             # steps to finish, and nothing
                                             # starts beside it
+      tty: true                             # prints to a terminal, not a pipe,
+                                            # for a tool that checks (the QR
+                                            # code of `expo start`)
       kind: push                            # push | pull select the built-in
                                             # registry transfer; setup | build |
                                             # test | deploy | anything else is
@@ -5488,6 +5491,9 @@ workflow name. Small packages can write them inline under `workflows:` instead
       greedy: true                          # runs alone: waits for running
                                             # steps to finish, and nothing
                                             # starts beside it
+      tty: true                             # prints to a terminal, not a pipe,
+                                            # for a tool that checks (the QR
+                                            # code of `expo start`)
       kind: push                            # push | pull select the built-in
                                             # registry transfer; setup | build |
                                             # test | deploy | anything else is

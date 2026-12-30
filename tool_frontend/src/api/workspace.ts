@@ -35,6 +35,8 @@ export interface WorkflowStep {
   warn_on_error?: boolean;
   /** Runs alone: nothing else runs while it does. */
   greedy?: boolean;
+  /** Its command prints to a terminal rather than a pipe. */
+  tty?: boolean;
   recover: boolean;
   on_error: string | null;
   /** Variables this step sets for itself, on top of the run's environment. */

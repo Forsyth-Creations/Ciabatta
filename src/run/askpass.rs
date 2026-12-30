@@ -236,11 +236,20 @@ mod tests {
             helpers.dir().display(),
             fake.display()
         );
-        let out = Command::new(helpers.dir().join("sudo"))
-            .args(args)
-            .env("PATH", path)
-            .output()
-            .unwrap();
+        let out = loop {
+            let out = Command::new(helpers.dir().join("sudo"))
+                .args(args)
+                .env("PATH", &path)
+                .output();
+            match out {
+                // Another test starting a process holds a copy of the script,
+                // still open for writing, until that process is under way.
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                out => break out.unwrap(),
+            }
+        };
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 

@@ -518,6 +518,11 @@ function StepBadges({ step }: { step: WorkflowStep }) {
           <Chip size="small" variant="outlined" color="info" label="greedy" />
         </Tooltip>
       )}
+      {step.tty && (
+        <Tooltip title="Its command prints to a terminal of its own, not a pipe">
+          <Chip size="small" variant="outlined" label="tty" />
+        </Tooltip>
+      )}
       {step.requires.map((tool) => (
         <Chip
           key={tool}

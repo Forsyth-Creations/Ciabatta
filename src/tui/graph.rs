@@ -523,6 +523,9 @@ fn detail(frame: &mut Frame, area: Rect, step: Option<&RunStep>, graph: &Workflo
     if step.greedy {
         field("greedy", "runs alone; nothing else runs beside it".into());
     }
+    if step.tty {
+        field("tty", "prints to a terminal of its own".into());
+    }
     if !step.when.is_empty() {
         field("when", step.when.join(" and "));
     }

@@ -1971,6 +1971,10 @@ into `offloaded/<job number>/`, so variants of one commit land side by side.
 The run sees that number as `CIABATTA_EXECUTION_NUMBER`. Set
 `workspace.offload_dir` in the root config to put them elsewhere.
 
+Outputs travel 16 at a time, and the job's log says how far they have got. An
+upload that fails or stalls is tried again, and cancelling works at this point
+too: the job ends as cancelled, and its message says how the run itself went.
+
 ```bash
 ciabatta offload list         # this project's recent jobs (--all: every project's)
 ciabatta offload logs 12      # follow a job's log, then fetch its outputs

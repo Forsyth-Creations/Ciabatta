@@ -5430,6 +5430,12 @@ Offloaded as job 31 — deploy at 9b1e0c47aa21 on galileo
   12/out/app            # ciabatta build --offload
   13/out/app            # ciabatta build --offload -e MODE=debug`}</Pre>
         <P>
+          Outputs travel 16 at a time, and the job&apos;s log says how far they
+          have got. An upload that fails or stalls is tried again, and
+          cancelling works at this point too: the job ends as cancelled, and its
+          message says how the run itself went.
+        </P>
+        <P>
           A step without declared outputs still runs; nothing of it comes back.
           The run sees its number as <C>CIABATTA_EXECUTION_NUMBER</C>, for a
           step that wants to name what it builds after it too. Move the folder

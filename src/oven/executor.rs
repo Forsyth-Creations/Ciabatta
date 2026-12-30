@@ -600,6 +600,8 @@ struct Cache {
     server: String,
     token: String,
     id: String,
+    /// [`UPLOAD_PATIENCE`], shorter in the tests.
+    patience: Duration,
 }
 
 /// The cache no longer knows this executor.
@@ -613,13 +615,70 @@ impl std::fmt::Display for Unpaired {
 }
 impl std::error::Error for Unpaired {}
 
+/// The cache answered, and said no.
+#[derive(Debug)]
+struct Refused {
+    status: reqwest::StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.status, self.message)
+    }
+}
+impl std::error::Error for Refused {}
+
+/// Whether asking again could go better: the cache wasn't reached, didn't
+/// answer in time, or said the trouble was its own.
+fn worth_retrying(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<Refused>() {
+        Some(refused) => refused.status.is_server_error(),
+        None => error.chain().any(|e| e.is::<reqwest::Error>()),
+    }
+}
+
+/// Whether the cache has given up on the job, or on this executor, so that
+/// nothing more sent for it will be taken.
+fn job_is_over(error: &anyhow::Error) -> bool {
+    error.is::<Unpaired>()
+        || error.downcast_ref::<Refused>().is_some_and(|r| {
+            matches!(
+                r.status,
+                reqwest::StatusCode::CONFLICT | reqwest::StatusCode::NOT_FOUND
+            )
+        })
+}
+
+/// Outputs sent to the cache at once. A job can have thousands of small ones,
+/// and one at a time each waits out a whole round trip: at 0.4 s apiece, 5,000
+/// files take half an hour.
+const UPLOADS_AT_ONCE: usize = 16;
+
+/// Tries at one file, or at reporting a result, before giving up on it.
+const TRIES: u32 = 4;
+
+/// Files in a row that couldn't be sent before the rest aren't tried.
+const FAILURES_BEFORE_STOPPING: u32 = 20;
+
+/// How often the job's log says how far sending has got.
+const PROGRESS_EVERY: Duration = Duration::from_secs(5);
+
+/// How long an upload may take beyond what its size accounts for.
+const UPLOAD_PATIENCE: Duration = Duration::from_secs(30);
+
+/// The slowest connection, in bytes a second, an upload is given time for.
+const SLOWEST_UPLOAD: u64 = 128 * 1024;
+
 impl Cache {
     fn new(pairing: &Pairing, id: &str, tls_verify: bool) -> Result<Self> {
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(!tls_verify)
+            .connect_timeout(Duration::from_secs(10))
             .build()?;
         Ok(Cache {
             http,
+            patience: UPLOAD_PATIENCE,
             server: pairing.server.clone(),
             token: pairing.token.clone(),
             id: id.to_string(),
@@ -645,13 +704,16 @@ impl Cache {
         if status == reqwest::StatusCode::UNAUTHORIZED {
             return Err(Unpaired.into());
         }
-        let body = response.text().await.unwrap_or_default();
+        let body = response
+            .text()
+            .await
+            .with_context(|| format!("lost the connection to {}", self.server))?;
         if !status.is_success() {
             let message = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v["error"].as_str().map(str::to_string))
                 .unwrap_or(body);
-            bail!("{status}: {message}");
+            return Err(Refused { status, message }.into());
         }
         serde_json::from_str(&body).context("the cache answered with something unexpected")
     }
@@ -719,21 +781,31 @@ impl Cache {
         Ok(())
     }
 
+    /// Send one output, trying again when the connection fails or stalls.
     async fn upload(&self, job: u32, path: &str, bytes: Vec<u8>) -> Result<OutputFile> {
         let encoded: Vec<String> = path.split('/').map(url_encode).collect();
-        self.send(
-            self.request(
-                reqwest::Method::PUT,
-                &format!("/api/oven/jobs/{job}/outputs/{}", encoded.join("/")),
+        let url = format!("/api/oven/jobs/{job}/outputs/{}", encoded.join("/"));
+        // Bounded, because a connection that dies silently (a laptop's Wi-Fi,
+        // a changed address) otherwise never answers and never fails.
+        let limit = self.patience + Duration::from_secs(bytes.len() as u64 / SLOWEST_UPLOAD);
+        let bytes = axum::body::Bytes::from(bytes);
+        retrying(|| {
+            self.send(
+                self.request(reqwest::Method::PUT, &url)
+                    .timeout(limit)
+                    .body(bytes.clone()),
             )
-            .body(bytes),
-        )
+        })
         .await
     }
 
+    /// Report how a job ended. Tried again like an upload is: a result that
+    /// never arrives leaves the job "running" on the cache for good.
     async fn finish(&self, job: u32, finish: &Finish) -> Result<()> {
-        let _: serde_json::Value = self
-            .send(
+        let tries = AtomicU32::new(0);
+        let sent: Result<serde_json::Value> = retrying(|| {
+            tries.fetch_add(1, Ordering::Relaxed);
+            self.send(
                 self.request(
                     reqwest::Method::POST,
                     &format!("/api/oven/jobs/{job}/finish"),
@@ -741,9 +813,106 @@ impl Cache {
                 .timeout(Duration::from_secs(30))
                 .json(finish),
             )
-            .await?;
-        Ok(())
+        })
+        .await;
+        match sent {
+            // An earlier try arrived and only its answer was lost.
+            Err(e)
+                if tries.load(Ordering::Relaxed) > 1
+                    && e.downcast_ref::<Refused>()
+                        .is_some_and(|r| r.status == reqwest::StatusCode::CONFLICT) =>
+            {
+                Ok(())
+            }
+            other => other.map(|_| ()),
+        }
     }
+}
+
+/// Run `attempt` until it works, fails for good, or has had [`TRIES`].
+async fn retrying<T, F>(attempt: impl Fn() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let mut tried = 1;
+    loop {
+        match attempt().await {
+            Err(e) if tried < TRIES && worth_retrying(&e) => {
+                tracing::debug!("try {tried} of {TRIES} failed: {e:#}");
+                tokio::time::sleep(Duration::from_millis(250) * 4u32.pow(tried - 1)).await;
+                tried += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Send a job's output files to the cache, several at once, until they are
+/// all there, `cancel` says to stop, or the cache clearly isn't taking them.
+/// The files that arrived, and whether it was cancelled.
+async fn send_outputs(
+    cache: &Cache,
+    job: u32,
+    root: &Path,
+    files: Vec<String>,
+    cancel: &mut tokio::sync::watch::Receiver<bool>,
+    say: &(dyn Fn(String) + Sync),
+) -> (Vec<OutputFile>, bool) {
+    use futures::StreamExt;
+    let total = files.len();
+    say(format!("Sending back {total} output file(s)…"));
+    let started = std::time::Instant::now();
+    let mut sent: Vec<OutputFile> = Vec::with_capacity(total);
+    let mut failed_in_a_row = 0;
+
+    let mut uploads = futures::stream::iter(files.into_iter().map(|file| async move {
+        let result = match tokio::fs::read(root.join(&file)).await {
+            Ok(bytes) => cache.upload(job, &file, bytes).await,
+            Err(e) => Err(anyhow::Error::new(e).context("couldn't read it")),
+        };
+        (file, result)
+    }))
+    .buffer_unordered(UPLOADS_AT_ONCE);
+    let mut progress =
+        tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_EVERY, PROGRESS_EVERY);
+
+    let cancelled = loop {
+        tokio::select! {
+            _ = cancel.wait_for(|c| *c) => break true,
+            _ = progress.tick() => say(format!("  sent {} of {total}", sent.len())),
+            next = uploads.next() => match next {
+                None => break false,
+                Some((_, Ok(output))) => {
+                    failed_in_a_row = 0;
+                    sent.push(output);
+                }
+                Some((file, Err(e))) => {
+                    say(format!("✗ couldn't send {file}: {e:#}"));
+                    failed_in_a_row += 1;
+                    if job_is_over(&e) || failed_in_a_row == FAILURES_BEFORE_STOPPING {
+                        say("✗ not trying the rest: the cache isn't taking them".to_string());
+                        break false;
+                    }
+                }
+            },
+        }
+    };
+    drop(uploads);
+    // They arrive in any order; a job's outputs are listed in one.
+    sent.sort_by(|a, b| a.path.cmp(&b.path));
+    say(format!(
+        "{} {} of {total} output file(s) sent back in {:.1}s",
+        if cancelled {
+            "■ cancelled:"
+        } else if sent.len() == total {
+            "✓"
+        } else {
+            "✗ only"
+        },
+        sent.len(),
+        started.elapsed().as_secs_f64()
+    ));
+    (sent, cancelled)
 }
 
 /// Percent-encode one path segment.
@@ -1029,12 +1198,12 @@ async fn execute(
         stop_session(leader, Duration::from_secs(5)).await;
     }
 
-    let state = match &result {
+    let mut state = match &result {
         None => JobState::Cancelled,
         Some(Ok(status)) if status.success() => JobState::Succeeded,
         Some(_) => JobState::Failed,
     };
-    let message = match &result {
+    let mut message = match &result {
         None => Some("cancelled".to_string()),
         Some(Ok(status)) if status.success() => None,
         Some(Ok(_)) => Some(format!("{} failed", job.spec().workflows.join(" "))),
@@ -1056,15 +1225,15 @@ async fn execute(
                     .to_string(),
             ),
             Ok(files) => {
-                say(format!("Sending back {} output file(s)…", files.len()));
-                for file in files {
-                    match std::fs::read(root.join(&file)) {
-                        Ok(bytes) => match cache.upload(job.id, &file, bytes).await {
-                            Ok(sent) => outputs.push(sent),
-                            Err(e) => say(format!("✗ couldn't send {file}: {e:#}")),
-                        },
-                        Err(e) => say(format!("✗ couldn't read {file}: {e}")),
-                    }
+                let (sent, cancelled) =
+                    send_outputs(cache, job.id, &root, files, &mut cancel, &say).await;
+                outputs = sent;
+                if cancelled {
+                    message = Some(format!(
+                        "cancelled while sending its outputs back; the run itself had {}",
+                        state.word()
+                    ));
+                    state = JobState::Cancelled;
                 }
             }
             Err(e) => say(format!("✗ couldn't work out the run's outputs: {e:#}")),
@@ -1861,6 +2030,136 @@ fn collect_outputs(cwd: &Path, job: &Job) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cache that answers uploads with `answer`, called with the path and
+    /// which try at that path this is. Also counts the requests.
+    async fn fake_cache<F, Fut>(answer: F) -> (Cache, Arc<AtomicU32>)
+    where
+        F: Fn(String, u32) -> Fut + Clone + Send + Sync + 'static,
+        Fut: Future<Output = StatusCode> + Send + 'static,
+    {
+        let count = Arc::new(AtomicU32::new(0));
+        let tries: Arc<Mutex<HashMap<String, u32>>> = Arc::default();
+        let counted = count.clone();
+        let app = Router::new().route(
+            "/api/oven/jobs/{id}/outputs/{*path}",
+            axum::routing::put(
+                move |axum::extract::Path((_, path)): axum::extract::Path<(u32, String)>,
+                      body: axum::body::Bytes| {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    let nth = {
+                        let mut tries = tries.lock().unwrap();
+                        let n = tries.entry(path.clone()).or_default();
+                        *n += 1;
+                        *n
+                    };
+                    let answer = answer(path.clone(), nth);
+                    async move {
+                        let size = body.len() as u64;
+                        (answer.await, Json(OutputFile { path, size }))
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let pairing = Pairing {
+            server,
+            token: "t".into(),
+        };
+        let mut cache = Cache::new(&pairing, "e", true).unwrap();
+        cache.patience = Duration::from_millis(400);
+        (cache, count)
+    }
+
+    fn output_files(name: &str, count: usize) -> (PathBuf, Vec<String>) {
+        let root = scratch(name);
+        std::fs::create_dir_all(root.join("out")).unwrap();
+        let files: Vec<String> = (0..count).map(|i| format!("out/{i:04}.js")).collect();
+        for file in &files {
+            std::fs::write(root.join(file), file).unwrap();
+        }
+        (root, files)
+    }
+
+    #[tokio::test]
+    async fn outputs_are_sent_several_at_once_and_listed_in_order() {
+        let (cache, _) = fake_cache(|_, _| async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            StatusCode::OK
+        })
+        .await;
+        let (root, files) = output_files("send-many", 160);
+        let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+        let started = std::time::Instant::now();
+        let (sent, cancelled) =
+            send_outputs(&cache, 1, &root, files.clone(), &mut cancel, &|_| {}).await;
+        // One at a time is 8 seconds; 16 at a time, half of one.
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert!(!cancelled);
+        let paths: Vec<String> = sent.into_iter().map(|o| o.path).collect();
+        assert_eq!(paths, files);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn an_upload_that_stalls_or_fails_once_is_tried_again() {
+        let (cache, count) = fake_cache(|path, nth| async move {
+            match (path.as_str(), nth) {
+                // Never answers: what a silently dead connection looks like.
+                ("out/0000.js", 1) => std::future::pending().await,
+                ("out/0001.js", 1) => StatusCode::BAD_GATEWAY,
+                _ => StatusCode::OK,
+            }
+        })
+        .await;
+        let (root, files) = output_files("send-retry", 3);
+        let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+        let (sent, _) = send_outputs(&cache, 1, &root, files, &mut cancel, &|_| {}).await;
+        assert_eq!(sent.len(), 3);
+        assert_eq!(count.load(Ordering::SeqCst), 5);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_cancel_stops_the_sending() {
+        let (cache, count) = fake_cache(|_, _| std::future::pending()).await;
+        let (root, files) = output_files("send-cancel", 100);
+        let (cancel_tx, mut cancel) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = cancel_tx.send(true);
+            std::future::pending::<()>().await;
+        });
+        let started = std::time::Instant::now();
+        let (sent, cancelled) = send_outputs(&cache, 1, &root, files, &mut cancel, &|_| {}).await;
+        assert!(cancelled && sent.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(count.load(Ordering::SeqCst) <= UPLOADS_AT_ONCE as u32);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn a_job_the_cache_gave_up_on_isnt_sent_file_by_file() {
+        let (cache, count) = fake_cache(|_, _| async { StatusCode::CONFLICT }).await;
+        let (root, files) = output_files("send-over", 200);
+        let (_keep, mut cancel) = tokio::sync::watch::channel(false);
+        let said = Mutex::new(Vec::new());
+        let (sent, cancelled) = send_outputs(&cache, 1, &root, files, &mut cancel, &|line| {
+            said.lock().unwrap().push(line)
+        })
+        .await;
+        assert!(sent.is_empty() && !cancelled);
+        assert!(count.load(Ordering::SeqCst) < 3 * UPLOADS_AT_ONCE as u32);
+        assert!(
+            said.lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("not trying the rest"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     #[test]
     fn a_code_is_its_digits_however_it_is_typed() {

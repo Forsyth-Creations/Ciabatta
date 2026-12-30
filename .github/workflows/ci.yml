@@ -4,6 +4,13 @@ name: CI
 # run the gates on three platforms; a `v*` tag additionally cuts the release,
 # publishes the crate, and deploys the website to GitHub Pages.
 #
+# There is one build cycle, not a test build and then a release build: the leg
+# that tests a platform also packages its download. So the macOS and Windows
+# archives hold the very binary the gates ran beside, and a release waits for one
+# macOS runner rather than three. Running this workflow by hand makes the
+# archives too, without releasing anything, which is how to try a change to the
+# packaging.
+#
 # Ciabatta drives its own build. `ciabatta build` and `ciabatta test` are the
 # same two commands a contributor runs locally, and the graph they execute lives
 # in `.ciabatta/workflows/` — so the ordering (web app and extension before the
@@ -21,6 +28,8 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # 'true' when this run should produce the release archives.
+  PACKAGE: ${{ startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -201,6 +210,60 @@ jobs:
           path: editors/dist/ciabatta-vscode.vsix
           if-no-files-found: error
 
+      # The release archives. On macOS and Windows the native one is the binary
+      # built and tried above, so nothing is compiled again for it.
+      #
+      # Only what a runner can't produce natively is compiled here: Intel macOS,
+      # and Linux, which ships as fully static musl so it runs on any distro,
+      # old or new. The web apps and the extension those embed are already in
+      # the checkout, which `cross` mounts into its container. These call cargo
+      # directly because `ciabatta build` has no way to say `--target`.
+      - name: Install cross
+        if: env.PACKAGE == 'true' && runner.os == 'Linux'
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cross
+
+      - name: Package (Linux)
+        if: env.PACKAGE == 'true' && runner.os == 'Linux'
+        run: |
+          for arch in x86_64 aarch64; do
+            target="$arch-unknown-linux-musl"
+            # A target directory of its own: sharing `target/` can hand the
+            # container build scripts linked against this runner's newer glibc.
+            cross build --release --target "$target" --target-dir "target/cross-$arch"
+            install/package.sh "target/cross-$arch/$target/release/ciabatta" "ciabatta-linux-$arch.tar.gz"
+          done
+
+      - name: Package (macOS)
+        if: env.PACKAGE == 'true' && runner.os == 'macOS'
+        run: |
+          # The native binary is only the ARM download if this is an ARM Mac.
+          rustc -vV | grep -qx 'host: aarch64-apple-darwin'
+          install/package.sh target/release/ciabatta ciabatta-macos-aarch64.tar.gz
+          rustup target add x86_64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+          install/package.sh target/x86_64-apple-darwin/release/ciabatta ciabatta-macos-x86_64.tar.gz
+
+      - name: Package (Windows)
+        if: env.PACKAGE == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not ((rustc -vV) -contains 'host: x86_64-pc-windows-msvc')) { throw 'not an x86_64 MSVC toolchain' }
+          Copy-Item target/release/ciabatta.exe, install/install.ps1, python-dist/*.whl .
+          $wheel = (Get-ChildItem *.whl).Name
+          Compress-Archive -Path ciabatta.exe, install.ps1, $wheel -DestinationPath ciabatta-windows-x86_64.zip
+
+      - name: Upload the archives
+        if: env.PACKAGE == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ciabatta-archives-${{ runner.os }}
+          path: |
+            ciabatta-*.tar.gz
+            ciabatta-*.zip
+          if-no-files-found: error
+
       # The public website is a member of the same graph, so `ciabatta build`
       # above already built it. Only *publishing* waits for a tag. The Python
       # wheel goes on it too, under python/, with an index page so
@@ -263,159 +326,10 @@ jobs:
             exit 1
           fi
 
-  build:
-    name: Build ${{ matrix.target }}
-    if: startsWith(github.ref, 'refs/tags/')
-    needs: [verify, test]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    strategy:
-      matrix:
-        include:
-          # Linux builds target musl so the binaries are fully static with no
-          # glibc dependency -- they run on any Linux distro, old or new.
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-latest
-            artifact: ciabatta
-            archive: ciabatta-linux-x86_64.tar.gz
-            use_cross: true
-
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-latest
-            artifact: ciabatta
-            archive: ciabatta-linux-aarch64.tar.gz
-            use_cross: true
-
-          - target: x86_64-apple-darwin
-            runner: macos-latest
-            artifact: ciabatta
-            archive: ciabatta-macos-x86_64.tar.gz
-
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-            artifact: ciabatta
-            archive: ciabatta-macos-aarch64.tar.gz
-
-          - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            artifact: ciabatta.exe
-            archive: ciabatta-windows-x86_64.zip
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Install cross
-        if: matrix.use_cross
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cross
-
-      - name: Cache cargo dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-
-      # The embedded assets are built on the host even for the musl legs —
-      # `cross` mounts the checkout into its container, so what is produced here
-      # is visible to the build inside.
-      #
-      # Called directly rather than through `ciabatta build`, which would mean
-      # bootstrapping a native binary on every leg purely to sequence two
-      # independent yarn commands. The one thing the graph adds — ordering the
-      # assets before the binary — is expressed by the step order here, because
-      # the binary below can't go through the graph anyway: it cross-compiles to
-      # a specific --target, which the workflow's plain `cargo build --release`
-      # can't express.
-      - name: Enable Corepack
-        run: corepack enable
-
-      - uses: actions/setup-node@v6
-        with:
-          cache: yarn
-          cache-dependency-path: yarn.lock
-
-      - run: yarn install --immutable
-
-      - name: Build the web app
-        run: yarn workspace ciabatta-tool-frontend build
-
-      - name: Build the remote cache admin app
-        run: yarn workspace ciabatta-remote-cache-web build
-
-      - name: Package the VS Code extension
-        run: yarn workspace ciabatta-vscode build
-
-      - name: Verify the real assets will be embedded
-        shell: bash
-        run: |
-          for app in tool_frontend remote-cache-web; do
-            if grep -q 'ciabatta-placeholder-bundle' "$app/dist/index.html"; then
-              echo "::error::$app/dist holds the build.rs placeholder, not the built app."
-              exit 1
-            fi
-            test -d "$app/dist/assets"
-          done
-          test -s editors/dist/ciabatta-vscode.vsix
-
-      - name: Build release binary
-        shell: bash
-        run: |
-          if [ "${{ matrix.use_cross }}" = "true" ]; then
-            cross build --release --target ${{ matrix.target }}
-          else
-            cargo build --release --target ${{ matrix.target }}
-          fi
-
-      # The Python library rides along in every archive. It is one
-      # pure-Python wheel for every OS, so rather than run each leg's binary
-      # (the cross-compiled ones can't run here) the legs take the copy the
-      # ubuntu test leg wrote and tried.
-      - name: Fetch the Python wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: ciabatta-python-wheel
-          path: python-dist
-
-      - name: Package (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          cp target/${{ matrix.target }}/release/${{ matrix.artifact }} .
-          cp install/install.sh .
-          cp python-dist/*.whl .
-          tar czf ${{ matrix.archive }} ${{ matrix.artifact }} install.sh *.whl
-
-      - name: Package (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Copy-Item target/${{ matrix.target }}/release/${{ matrix.artifact }} .
-          Copy-Item install\install.ps1 .
-          Copy-Item python-dist\*.whl .
-          $wheel = (Get-ChildItem *.whl).Name
-          Compress-Archive -Path ${{ matrix.artifact }}, install.ps1, $wheel -DestinationPath ${{ matrix.archive }}
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
-
   release:
     name: Create GitHub Release
     if: startsWith(github.ref, 'refs/tags/')
-    # `test` as well as `build`, because the .vsix attached to the release is
-    # the one that job uploaded — the release legs above build their own copy to
-    # embed, but only one should be published.
-    needs: [build, test]
+    needs: [verify, test]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -459,8 +373,8 @@ jobs:
       # The crate carries tool_frontend/dist, remote-cache-web/dist and
       # editors/dist (see `include` in Cargo.toml), so all three have to be
       # built here or the published crate ships placeholder pages and no
-      # extension. Same reasoning as the release legs
-      # for not going through `ciabatta build`.
+      # extension. Called directly rather than through `ciabatta build`, which
+      # would mean compiling a ciabatta first just to run three yarn commands.
       - name: Enable Corepack
         run: corepack enable
 

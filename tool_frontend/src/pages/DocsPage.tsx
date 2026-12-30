@@ -3527,6 +3527,11 @@ export CIABATTA_VIZ=tui              # …or make that the default for every run
               running. Or click a step to go straight to it.
             </>,
             <>
+              <strong>Output keeps its colours.</strong> Commands are told they
+              may use colour, and what they print is drawn as they coloured it.
+              Set <C>NO_COLOR</C> to turn that off.
+            </>,
+            <>
               <strong>The mouse wheel scrolls the output.</strong> Scrolling up
               stops following: new lines keep arriving below without moving what
               you&apos;re reading. Scroll back to the bottom, or press <C>f</C>{" "}

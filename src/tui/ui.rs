@@ -519,24 +519,9 @@ fn render_logs(f: &mut Frame, area: Rect, app: &mut App) {
     };
 
     // Each wrapped segment is one row, so scrolling counts what's on screen.
-    // The env report arrives coloured, as the terminal shows it; step output
-    // is styled here, line by line.
-    let coloured = app.pane == Pane::Env;
-    let rows: Vec<Line> = app
-        .selected_logs()
-        .iter()
-        .flat_map(|l| match coloured {
-            true => ansi_rows(l, inner_width),
-            false => {
-                let style = log_style(l);
-                wrap_line(l, inner_width)
-                    .into_iter()
-                    .map(move |seg| Line::styled(seg, style))
-                    .collect()
-            }
-        })
-        .collect();
-    let total = rows.len();
+    let logs = app.selected_logs();
+    let heights: Vec<usize> = logs.iter().map(|l| rows_in(l, inner_width)).collect();
+    let total: usize = heights.iter().sum();
     let most = total.saturating_sub(height);
     app.saw_rows(total);
     // Scrolled further than there is to scroll: hold at the top.
@@ -553,8 +538,23 @@ fn render_logs(f: &mut Frame, area: Rect, app: &mut App) {
     }
     title.push(' ');
 
-    let empty = rows.is_empty();
-    let visible: Vec<Line> = rows.into_iter().skip(start).take(height).collect();
+    let empty = total == 0;
+    // Only the lines on screen are styled: a long log is redrawn many times a
+    // second, and nearly all of it is out of sight.
+    let mut above = start;
+    let mut visible: Vec<Line> = Vec::with_capacity(height);
+    for (line, rows) in app.selected_logs().iter().zip(heights) {
+        if above >= rows {
+            above -= rows;
+            continue;
+        }
+        if visible.len() >= height {
+            break;
+        }
+        visible.extend(log_rows(line, inner_width).into_iter().skip(above));
+        above = 0;
+    }
+    visible.truncate(height);
     let body = if empty {
         let note = match app.selected_step().map(|s| s.status) {
             Some(StepStatus::Pending) => "Waiting for what it needs.",
@@ -608,69 +608,184 @@ fn log_style(line: &str) -> Style {
     }
 }
 
-/// A line carrying SGR colour escapes, as styled rows no wider than `width`.
-///
-/// Understands what the env report writes — the eight colours and their
-/// bright forms, bold, dim, and the resets — and drops any other escape rather
-/// than drawing it, since an escape on screen is garbage and also throws the
-/// wrapping off. Dim is drawn dark grey, as the TUI draws everything faint.
-pub(super) fn ansi_rows(line: &str, width: usize) -> Vec<Line<'static>> {
-    let plain = Style::default().fg(Color::Gray);
-    let mut style = plain;
-    let mut cells: Vec<(char, Style)> = Vec::new();
-    let mut chars = line.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\x1b' {
-            cells.push((c, style));
-            continue;
-        }
-        if chars.peek() != Some(&'[') {
-            continue;
-        }
-        chars.next();
-        let mut params = String::new();
-        let mut end = None;
-        for c in chars.by_ref() {
-            if c.is_ascii_digit() || c == ';' {
-                params.push(c);
-            } else {
-                end = Some(c);
-                break;
-            }
-        }
-        if end != Some('m') {
-            continue;
-        }
-        let codes: Vec<u16> = params.split(';').map(|p| p.parse().unwrap_or(0)).collect();
-        let mut codes = codes.into_iter();
-        while let Some(code) = codes.next() {
-            style = match code {
-                0 => plain,
-                1 => style.add_modifier(Modifier::BOLD),
-                2 => style.fg(Color::DarkGray),
-                22 => style
-                    .remove_modifier(Modifier::BOLD)
-                    .fg(plain.fg.unwrap_or(Color::Gray)),
-                30..=37 => style.fg(ansi_colour(code - 30, false)),
-                90..=97 => style.fg(ansi_colour(code - 90, true)),
-                39 => style.fg(Color::Gray),
-                // 256-colour and truecolour forms: skip their arguments.
-                38 => {
-                    match codes.next() {
-                        Some(5) => {
-                            codes.next();
-                        }
-                        Some(2) => {
-                            codes.nth(2);
-                        }
-                        _ => {}
-                    }
-                    style
-                }
-                _ => style,
+/// One line of output as the rows it is drawn on: in its own colours if it came
+/// with any, and otherwise in one that says what kind of line it is.
+fn log_rows(line: &str, width: usize) -> Vec<Line<'static>> {
+    if line.contains('\x1b') {
+        return ansi_rows(line, width);
+    }
+    let style = log_style(line);
+    wrap_line(line, width)
+        .into_iter()
+        .map(|row| Line::styled(row, style))
+        .collect()
+}
+
+/// How many rows [`log_rows`] makes of a line. Asked of every line of the log
+/// on every frame, so it only counts.
+fn rows_in(line: &str, width: usize) -> usize {
+    let mut seen = 0;
+    let mut rest = line;
+    while let Some(at) = rest.find('\x1b') {
+        seen += rest[..at].chars().count();
+        rest = &rest[at + 1..];
+        if let Some(escape) = rest.strip_prefix('[') {
+            rest = match escape.find(|c| ('@'..='~').contains(&c)) {
+                Some(end) => &escape[end + 1..],
+                None => "",
             };
         }
     }
+    seen += rest.chars().count();
+    seen.div_ceil(width.max(1)).max(1)
+}
+
+/// Walk a line's visible characters, each with the codes of any SGR escapes
+/// since the last. Other CSI escapes are skipped.
+fn each_visible(line: &str, mut visit: impl FnMut(char, &[String])) {
+    let mut chars = line.chars().peekable();
+    let mut pending: Vec<String> = Vec::new();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            visit(c, &pending);
+            pending.clear();
+            continue;
+        }
+        if chars.next_if_eq(&'[').is_none() {
+            continue;
+        }
+        let mut params = String::new();
+        // Parameters and intermediates, up to the byte that ends the escape.
+        for c in chars.by_ref() {
+            if ('@'..='~').contains(&c) {
+                if c == 'm' {
+                    pending.push(std::mem::take(&mut params));
+                }
+                break;
+            }
+            params.push(c);
+        }
+    }
+}
+
+/// The colours in force at one point of a line.
+#[derive(Default, Clone, Copy)]
+struct Sgr {
+    fg: Option<Color>,
+    bg: Option<Color>,
+    dim: bool,
+    modifiers: Modifier,
+}
+
+impl Sgr {
+    /// Apply one escape's codes. Any this doesn't know changes nothing.
+    fn apply(&mut self, params: &str) {
+        let mut codes = params.split(';');
+        while let Some(code) = codes.next() {
+            // `38:2::r:g:b` and `4:3` carry their arguments with them.
+            let mut parts = code.split(':');
+            let number = |s: &str| s.parse::<u16>().unwrap_or(0);
+            match number(parts.next().unwrap_or("")) {
+                0 => *self = Sgr::default(),
+                1 => self.modifiers |= Modifier::BOLD,
+                2 => self.dim = true,
+                3 => self.modifiers |= Modifier::ITALIC,
+                4 => self.modifiers |= Modifier::UNDERLINED,
+                7 => self.modifiers |= Modifier::REVERSED,
+                9 => self.modifiers |= Modifier::CROSSED_OUT,
+                22 => {
+                    self.dim = false;
+                    self.modifiers -= Modifier::BOLD;
+                }
+                23 => self.modifiers -= Modifier::ITALIC,
+                24 => self.modifiers -= Modifier::UNDERLINED,
+                27 => self.modifiers -= Modifier::REVERSED,
+                29 => self.modifiers -= Modifier::CROSSED_OUT,
+                n @ 30..=37 => self.fg = Some(ansi_colour(n - 30, false)),
+                n @ 90..=97 => self.fg = Some(ansi_colour(n - 90, true)),
+                39 => self.fg = None,
+                n @ 40..=47 => self.bg = Some(ansi_colour(n - 40, false)),
+                n @ 100..=107 => self.bg = Some(ansi_colour(n - 100, true)),
+                49 => self.bg = None,
+                // 58 colours the underline, which isn't drawn, but its
+                // arguments still have to be stepped over.
+                n @ (38 | 48 | 58) => {
+                    let colour = match code.contains(':') {
+                        true => {
+                            let given: Vec<&str> = parts.collect();
+                            // The colour space before r:g:b is optional.
+                            match given.as_slice() {
+                                ["5", index] => extended("5", &[*index]),
+                                ["2", rgb @ ..] if rgb.len() >= 3 => {
+                                    let from = usize::from(rgb.len() > 3);
+                                    extended("2", &rgb[from..])
+                                }
+                                _ => None,
+                            }
+                        }
+                        false => {
+                            let kind = codes.next().unwrap_or("");
+                            let count = match kind {
+                                "5" => 1,
+                                "2" => 3,
+                                _ => 0,
+                            };
+                            extended(kind, &codes.by_ref().take(count).collect::<Vec<_>>())
+                        }
+                    };
+                    match n {
+                        38 => self.fg = colour.or(self.fg),
+                        48 => self.bg = colour.or(self.bg),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn style(self) -> Style {
+        // Dim is drawn dark grey, as the TUI draws everything faint, unless it
+        // is dimming a colour.
+        let fg = self.fg.unwrap_or(match self.dim {
+            true => Color::DarkGray,
+            false => Color::Gray,
+        });
+        let mut style = Style::default().fg(fg).add_modifier(self.modifiers);
+        if self.dim && self.fg.is_some() {
+            style = style.add_modifier(Modifier::DIM);
+        }
+        match self.bg {
+            Some(bg) => style.bg(bg),
+            None => style,
+        }
+    }
+}
+
+/// A 256-colour (`5`, an index) or truecolour (`2`, red, green and blue) code.
+fn extended(kind: &str, args: &[&str]) -> Option<Color> {
+    let args: Vec<u8> = args.iter().filter_map(|a| a.parse().ok()).collect();
+    match (kind, args.as_slice()) {
+        ("5", [index, ..]) => Some(Color::Indexed(*index)),
+        ("2", [r, g, b, ..]) => Some(Color::Rgb(*r, *g, *b)),
+        _ => None,
+    }
+}
+
+/// A line carrying SGR colour escapes, as styled rows no wider than `width`.
+///
+/// Any other escape is dropped rather than drawn, since an escape on screen is
+/// garbage and also throws the wrapping off.
+pub(super) fn ansi_rows(line: &str, width: usize) -> Vec<Line<'static>> {
+    let plain = Sgr::default().style();
+    let mut sgr = Sgr::default();
+    let mut cells: Vec<(char, Style)> = Vec::new();
+    each_visible(line, |c, escapes| {
+        for params in escapes {
+            sgr.apply(params);
+        }
+        cells.push((c, sgr.style()));
+    });
 
     let chunks: Vec<&[(char, Style)]> = match cells.is_empty() {
         true => vec![&[]],
@@ -901,6 +1016,98 @@ mod tests {
         let note = rows[0].spans.last().unwrap();
         assert_eq!(note.content, "[env]");
         assert_eq!(note.style.fg, Some(Color::DarkGray));
+    }
+
+    #[test]
+    fn every_way_of_writing_a_colour_is_drawn() {
+        let first = |line: &str| ansi_rows(line, 80)[0].spans[0].style;
+        assert_eq!(first("\x1b[38;5;208mx").fg, Some(Color::Indexed(208)));
+        assert_eq!(first("\x1b[38;2;1;2;3mx").fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(first("\x1b[38:2::1:2:3mx").fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(first("\x1b[38:2:1:2:3mx").fg, Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(first("\x1b[48;5;4;31mx").bg, Some(Color::Indexed(4)));
+        assert_eq!(first("\x1b[48;5;4;31mx").fg, Some(Color::Red));
+        assert_eq!(first("\x1b[42;30mx").bg, Some(Color::Green));
+        assert_eq!(
+            first("\x1b[31m\x1b[mx").fg,
+            Some(Color::Gray),
+            "a bare reset"
+        );
+        // Counting a line's rows agrees with drawing them, cut off or not.
+        for line in [
+            "",
+            "\x1b[1mab\x1b[0mcde",
+            "abc\x1b[3",
+            "\x1b[2Kabcdé\x1b[m",
+            "a\x1b7bcd",
+        ] {
+            assert_eq!(rows_in(line, 3), ansi_rows(line, 3).len(), "{line:?}");
+        }
+        // Ending bold leaves the colour alone.
+        let after = first("\x1b[1;32m\x1b[22mx");
+        assert_eq!(after.fg, Some(Color::Green));
+        assert!(!after.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_steps_own_colours_reach_the_screen() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new("build", ["compile"], false);
+        for line in ["\x1b[2K\x1b[35mpurple\x1b[0m plain", "error: uncoloured"] {
+            app.apply_update(crate::runner::ProgressUpdate::StepLog {
+                workflow: "build".into(),
+                step: "compile".into(),
+                line: line.into(),
+            });
+        }
+        app.select_last();
+        let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let at = app.log_area;
+        let cell = |x: u16, y: u16| terminal.backend().buffer()[(at.x + x, at.y + y)].clone();
+        assert_eq!((cell(0, 0).symbol(), cell(0, 0).fg), ("p", Color::Magenta));
+        assert_eq!((cell(7, 0).symbol(), cell(7, 0).fg), ("p", Color::Gray));
+        assert_eq!(cell(0, 1).fg, Color::Red, "still marked by what it says");
+    }
+
+    /// Only the rows on screen are built, so they have to be the right ones.
+    #[test]
+    fn scrolling_lands_on_the_same_rows_as_drawing_them_all() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut app = App::new("build", ["compile"], false);
+        app.run.logs = (0..40)
+            .map(|i| match i % 3 {
+                0 => format!("\x1b[32m{}\x1b[0m", format!("{i:02}").repeat(60)),
+                1 => String::new(),
+                _ => format!("{i:02}").repeat(i),
+            })
+            .collect();
+        let mut terminal = Terminal::new(TestBackend::new(70, 14)).unwrap();
+        for back in [None, Some(1), Some(7), Some(30), Some(5000)] {
+            app.scroll = back;
+            app.seen_rows = None;
+            terminal.draw(|f| render(f, &mut app)).unwrap();
+            let at = app.log_area;
+            let all: Vec<String> = app
+                .run
+                .logs
+                .iter()
+                .flat_map(|l| log_rows(l, at.width as usize))
+                .map(|row| row.to_string())
+                .collect();
+            let most = all.len() - at.height as usize;
+            let start = most - back.unwrap_or(0).min(most);
+            for y in 0..at.height {
+                let drawn: String = (at.x..at.right())
+                    .map(|x| terminal.backend().buffer()[(x, at.y + y)].symbol())
+                    .collect();
+                assert_eq!(
+                    drawn.trim_end(),
+                    all[start + y as usize],
+                    "{back:?} row {y}"
+                );
+            }
+        }
     }
 
     #[test]

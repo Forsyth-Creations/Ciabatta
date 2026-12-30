@@ -153,8 +153,8 @@ pub async fn run(
     for note in take_notes() {
         app.note(note);
     }
-    eprint!("{}", summary(&app));
     let coloured = crate::color::for_stream(io::IsTerminal::is_terminal(&io::stderr()));
+    eprint!("{}", summary(&app, coloured));
     if let Some(reran) = app.reran.render(coloured) {
         eprintln!("\n{reran}");
     }
@@ -164,7 +164,8 @@ pub async fn run(
 /// How many of a failed step's last lines the summary repeats.
 const FAILED_TAIL: usize = 20;
 
-fn summary(app: &App) -> String {
+/// `coloured` keeps the colours in what a failed step printed.
+fn summary(app: &App, coloured: bool) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     let outcome = if app.succeeded() {
@@ -211,7 +212,11 @@ fn summary(app: &App) -> String {
         let _ = writeln!(out, "\n── {} (last {FAILED_TAIL} lines) ──", step.name);
         let from = step.logs.len().saturating_sub(FAILED_TAIL);
         for line in &step.logs[from..] {
-            let _ = writeln!(out, "{line}");
+            let _ = match coloured {
+                // A line may leave a colour open, for the next one to end.
+                true if line.contains('\x1b') => writeln!(out, "{line}\x1b[0m"),
+                _ => writeln!(out, "{}", app::plain(line)),
+            };
         }
     }
     out

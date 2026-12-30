@@ -899,20 +899,34 @@ fn is_not_run(reason: &str) -> bool {
     reason.starts_with("not started") || reason.starts_with("blocked by")
 }
 
-/// A line as a terminal would have left it: escape sequences a tool sent
-/// anyway (colour is off for the TUI, but not every tool asks) are dropped, and
+static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+    regex::Regex::new(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
+        .expect("valid regex")
+});
+
+/// `line` without its colours, or any other escape.
+pub(super) fn plain(line: &str) -> std::borrow::Cow<'_, str> {
+    ESCAPES.replace_all(line, "")
+}
+
+/// A line as a terminal would have left it: colours stay, for the pane to draw;
+/// any other escape sequence — a cursor move, a window title — is dropped, and
 /// a progress bar redrawn with `\r` keeps only its last state.
 fn clean(line: &str) -> String {
-    static ESCAPES: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\x1b(\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)|[@-Z\\-_])")
-            .expect("valid regex")
-    });
     let last = line
         .trim_end_matches('\r')
         .rsplit('\r')
         .next()
         .unwrap_or("");
-    ESCAPES.replace_all(last, "").replace('\t', "    ")
+    ESCAPES
+        .replace_all(last, |found: &regex::Captures| {
+            let escape = &found[0];
+            match escape.starts_with("\x1b[") && escape.ends_with('m') {
+                true => escape.to_string(),
+                false => String::new(),
+            }
+        })
+        .replace('\t', "    ")
 }
 
 fn clock() -> String {
@@ -983,7 +997,15 @@ mod tests {
 
     #[test]
     fn escapes_and_redrawn_progress_are_cleaned_up() {
-        assert_eq!(clean("\x1b[1;32mok\x1b[0m done"), "ok done");
+        assert_eq!(
+            clean("\x1b[2K\x1b[1;32mok\x1b[0m done\x1b]0;title\x07"),
+            "\x1b[1;32mok\x1b[0m done",
+            "the colours stay, and nothing else does"
+        );
+        assert_eq!(
+            plain("\x1b[1;32mok\x1b[0m \x1b[38:2::1:2:3mdone"),
+            "ok done"
+        );
         assert_eq!(clean("10%\r50%\r100%"), "100%");
         assert_eq!(clean("a\tb"), "a    b");
     }

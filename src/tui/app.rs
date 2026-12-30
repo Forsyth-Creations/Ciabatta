@@ -258,6 +258,8 @@ pub struct App {
     /// What was raised in passing through [`super::note`], each once — shown
     /// in the run's log, and repeated in the summary left behind.
     pub notes: Vec<String>,
+    /// What the cache couldn't answer for, for the summary left behind.
+    pub reran: crate::run::reran::Reran,
     /// The mouse is handed back to the terminal and the pane is drawn alone,
     /// without borders, so a drag selects its text and nothing else.
     pub selecting: bool,
@@ -300,6 +302,7 @@ impl App {
             pane: Pane::Output,
             env: Vec::new(),
             notes: Vec::new(),
+            reran: Default::default(),
             selecting: false,
             selection: None,
             log_area: Default::default(),
@@ -370,6 +373,7 @@ impl App {
     }
 
     pub fn apply_update(&mut self, update: ProgressUpdate) {
+        self.reran.observe(&update);
         match update {
             ProgressUpdate::Started(_) => {}
             ProgressUpdate::StageStarted { stage, .. } => {

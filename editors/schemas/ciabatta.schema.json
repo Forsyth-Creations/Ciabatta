@@ -210,6 +210,11 @@
       "default": "ciabatta",
       "description": "Where the edges between sub-workspaces come from. `ciabatta` (the default): `depends_on` and `needs`. `bazel`: Bazel's build graph (`bazel query`), each package belonging to the sub-workspace whose directory holds it; `depends_on` and cross-workspace `needs` are ignored, `self:` needs still order workflows within a sub-workspace. `mixed`: both. Read from the monorepo root's config only; needs a MODULE.bazel (or WORKSPACE) at or above the root."
     },
+    "sha_without_comments": {
+      "type": "boolean",
+      "default": false,
+      "description": "Leave comments and blank lines out of cache keys, so commenting code doesn't rebuild it. Covers Rust, Python, JavaScript and TypeScript; other files are hashed as they are. Comments that tools read (Rust doc comments, `# type:`, `@ts-ignore`, `eslint-disable`) still count. Read from the monorepo root's config only; a `cache:` block overrides it for one workflow or step."
+    },
     "analyze": {
       "type": "object",
       "description": "Optional inputs for `ciabatta analyze` (paths relative to the project root).",

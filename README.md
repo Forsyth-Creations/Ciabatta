@@ -1373,6 +1373,35 @@ cache:
   no_outputs: true # skipped on unchanged inputs; holds nothing back
 ```
 
+**Comments that don't rebuild.** Put this at the top of the **root**
+`ciabatta.yaml`, beside `cache:` rather than inside it, and editing a comment or
+a blank line no longer changes a cache key:
+
+```yaml
+sha_without_comments: true
+```
+
+It covers Rust, Python, JavaScript and TypeScript (JSX included). Every other
+file, any source file that doesn't parse, and any over 1 MB is hashed as it is. Strings are
+never touched, and comments that something reads still count: Rust doc comments
+(`///`, `//!`), Python docstrings, `# type:`, `# noqa`, and JavaScript comments
+holding an `@`, `eslint`, `webpack` and the like. Turning it on changes the key of
+every file with comments, so expect one rebuild.
+
+A reused build is the one from before the comment moved, so line numbers in its
+panics and stack traces, and any comments it copied into its output, are the old
+ones. A step that is *about* comments or layout, such as a formatter's check or a
+documentation build, should opt out, or it will be skipped when it had something
+to say:
+
+```yaml
+cache:
+  sha_without_comments: false # in the workflow or the step
+```
+
+**What a run rebuilt.** When a run in the terminal or the TUI ends, it lists in
+green each step that ran because the cache couldn't answer for it, and why.
+
 **Rust builds: let Cargo name the files.** Hand-listing every crate, manifest
 and `target/` artifact in a multi-crate workspace goes stale the day someone
 adds a path dependency. `cache.cargo` asks `cargo metadata --no-deps --offline`

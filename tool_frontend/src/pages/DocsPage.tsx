@@ -2271,6 +2271,41 @@ cache:
           existing key.
         </P>
 
+        <SubHeading>Comments that don&apos;t rebuild</SubHeading>
+        <Pre>{`# .ciabatta/ciabatta.yaml, at the repo's root
+sha_without_comments: true`}</Pre>
+        <P>
+          With <C>sha_without_comments: true</C> at the top of the root config
+          (beside <C>cache:</C>, not inside it), editing a comment or a blank
+          line doesn&apos;t change a cache key. It covers Rust, Python,
+          JavaScript and TypeScript, JSX included. Every other file, any source
+          file that doesn&apos;t parse, and any over 1 MB is hashed as it is. Turning it on
+          changes the key of every file with comments, so expect one rebuild.
+        </P>
+        <P>
+          Strings are never touched, and a comment that something reads still
+          counts: Rust doc comments (<C>{"///"}</C>, <C>{"//!"}</C>), Python
+          docstrings, <C># type:</C> and <C># noqa</C>, and JavaScript comments
+          holding an <C>@</C>, <C>eslint</C>, <C>webpack</C> and the like.
+        </P>
+        <P>
+          A reused build is the one from before the comment moved, so line
+          numbers in its panics and stack traces are the old ones, and so are
+          any comments it copied into its output. A step that is about comments
+          or layout, such as <C>cargo fmt --check</C> or a documentation build,
+          should opt out with <C>sha_without_comments: false</C> in its
+          workflow&apos;s or its own <C>cache:</C>. Otherwise it is skipped when
+          it had something to say.
+        </P>
+
+        <SubHeading>What a run rebuilt</SubHeading>
+        <P>
+          When a run in the terminal or the TUI ends, it lists in green each
+          step that ran because the cache couldn&apos;t answer for it, and why.
+          On the run page, <strong>View → Actually ran</strong> draws the same
+          thing as a graph.
+        </P>
+
         <SubHeading>What the inputs leave out</SubHeading>
         <P>
           Four rules keep a path that <C>inputs</C> matches out of the key:{" "}
@@ -2400,6 +2435,21 @@ required_env: [API_URL, DEPLOY_TOKEN] # must be set, or the run won't start`}</P
           <C>build</C>, <C>7 packages</C>), with a count of how they are going.
           Pick a package from the node&apos;s list to draw it on its own. It
           turns itself on once a graph has more than 20 nodes.
+        </P>
+        <P>
+          <strong>Find a node</strong>, above the graph, rings every node whose
+          name matches and dims the rest. Several words must all match, so{" "}
+          <C>ui build</C> finds <C>ui:build:bundle</C>. Enter and Shift+Enter
+          move between matches; Esc clears it.
+        </P>
+        <P>
+          Two more switches in the <strong>View</strong> menu:{" "}
+          <strong>Group by workspace</strong> sorts the graph into one row per
+          sub-workspace (and turns Fold phases off, since a folded phase belongs
+          to several), and <strong>Actually ran</strong> draws only the steps
+          this run did the work of: nothing skipped, reused from the cache,
+          carried over from an earlier run or not reached. Two steps joined
+          through hidden ones are wired directly.
         </P>
         <P>
           Both lists key the cache. <C>required_env</C> values go in as a

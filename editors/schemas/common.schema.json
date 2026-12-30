@@ -78,6 +78,10 @@
           "type": "boolean",
           "description": "Leave out of `inputs` whatever git would ignore — every .gitignore in the tree and .git/info/exclude, but not your global excludes file, which differs between machines. Lets `inputs: [\"crates/**/*\"]` mean the sources without the build output next to them. Inputs only. Absent means inherit; off when never set."
         },
+        "sha_without_comments": {
+          "type": "boolean",
+          "description": "Key Rust, Python, JavaScript and TypeScript inputs on their code alone, so editing a comment or a blank line doesn't rebuild. Absent means inherit, and at the top the root config's own `sha_without_comments`. Set it to false for a step that reads comments: a formatter's check, a documentation build."
+        },
         "cargo": { "$ref": "#/$defs/cargoCache" },
         "remote": { "$ref": "#/$defs/remoteCache" }
       }

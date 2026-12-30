@@ -417,6 +417,9 @@ pub fn layer_over(base: &mut CacheConfig, over: &CacheConfig) {
     if let Some(gitignore) = over.gitignore {
         base.gitignore = Some(gitignore);
     }
+    if let Some(without) = over.sha_without_comments {
+        base.sha_without_comments = Some(without);
+    }
     if over.cargo.is_some() {
         base.cargo = over.cargo.clone();
     }

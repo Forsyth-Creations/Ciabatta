@@ -76,6 +76,15 @@ pub struct CiabattaConfig {
     /// [`crate::workspace::bazel`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build_backend: Option<crate::workspace::bazel::BuildBackend>,
+    /// Leave comments and blank lines out of what a source file contributes to
+    /// a cache key, so commenting code doesn't rebuild it. Rust, Python,
+    /// JavaScript and TypeScript; any other file is hashed as it is. Read from
+    /// the monorepo root's config only, and overridden for one workflow or step
+    /// by `sha_without_comments` in its `cache:`. See
+    /// [`crate::cache::comments`].
+    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::format::is_false")]
+    pub sha_without_comments: bool,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]

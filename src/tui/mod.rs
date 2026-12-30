@@ -154,6 +154,10 @@ pub async fn run(
         app.note(note);
     }
     eprint!("{}", summary(&app));
+    let coloured = crate::color::for_stream(io::IsTerminal::is_terminal(&io::stderr()));
+    if let Some(reran) = app.reran.render(coloured) {
+        eprintln!("\n{reran}");
+    }
     result.map(|()| app.succeeded())
 }
 

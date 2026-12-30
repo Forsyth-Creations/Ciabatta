@@ -1,6 +1,6 @@
 [package]
 name = "ciabatta"
-version = "0.12.3"
+version = "0.12.4"
 edition = "2024"
 description = "A command line tool for publishing artifacts to various registries"
 license = "MIT"
@@ -76,6 +76,12 @@ rand = "0.8"
 socket2 = { version = "0.6", features = ["all"] }
 serde_yaml_ng = "0.10"
 sha2 = "0.10"
+# Where the comments are in a JavaScript or TypeScript file, for
+# `sha_without_comments`. Telling one from a regex, a template or JSX text takes
+# a parser.
+oxc_allocator = "0.165"
+oxc_parser = { version = "0.165", default-features = false }
+oxc_span = "0.165"
 uuid = { version = "1", features = ["v4", "serde"] }
 ldap3 = { version = "0.12", default-features = false, features = ["tls-rustls-ring"] }
 # HTTPS for the remote cache server. All three are already in the tree through

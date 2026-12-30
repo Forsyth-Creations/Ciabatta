@@ -120,6 +120,7 @@ fn cache() -> crate::cache::CacheConfig {
         env: list(),
         exclude: list(),
         gitignore: Some(true),
+        sha_without_comments: Some(true),
         cargo: Some(cargo_spec()),
         // `#[serde(skip)]`: the step's sub-workspace, filled in at plan time.
         home: None,
@@ -327,6 +328,7 @@ fn config() -> crate::config::CiabattaConfig {
         ai: Some(ai()),
         cache: Some(cache()),
         build_backend: Some(crate::workspace::bazel::BuildBackend::Bazel),
+        sha_without_comments: true,
     }
 }
 

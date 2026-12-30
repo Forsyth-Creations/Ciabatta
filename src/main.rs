@@ -2417,6 +2417,7 @@ async fn run_plain(
     let mut open = true;
 
     let mut any_failed = false;
+    let mut reran = run::reran::Reran::default();
     loop {
         let update = if let Some(current) = asking.as_mut() {
             tokio::select! {
@@ -2467,6 +2468,7 @@ async fn run_plain(
             break;
         };
 
+        reran.observe(&update);
         match update {
             ProgressUpdate::InputRequested {
                 workflow,
@@ -2697,6 +2699,10 @@ async fn run_plain(
                 any_failed = true;
             }
         }
+    }
+
+    if let Some(text) = reran.render(color::enabled()) {
+        println!("\n{text}");
     }
 
     if any_failed {

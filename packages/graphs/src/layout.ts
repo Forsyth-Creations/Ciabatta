@@ -165,7 +165,26 @@ export interface LayeredGraph {
   routes: Map<string, EdgeRoute>;
   /** Where everything went — hand it back as `previous` to hold it there. */
   placement: Map<string, Placement>;
+  /** Each band, top to bottom — empty unless `band` was given. */
+  bands: Band[];
 }
+
+/** One horizontal strip of a banded layout: see `layeredLayout`'s `band`. */
+export interface Band {
+  /** What `band` returned for the nodes in it. */
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Room between a band's edge and the nodes in it. */
+const BAND_PADDING = 14;
+/** Room for a band's name, above its nodes. */
+const BAND_HEADER = 22;
+/** Room between one band and the next. */
+const BAND_GAP = 16;
 
 /**
  * The id of the lane a trunk takes through column `depth`. A trunk is one
@@ -276,6 +295,12 @@ export function layeredLayout(
      * wires are placed — beside what they connect to.
      */
     previous?: Map<string, Placement>;
+    /**
+     * Sort the nodes into horizontal bands, one under another in name order —
+     * a sub-workspace each, say. Columns still mean depth. A node with no band
+     * goes above them all. Has no effect while holding a layout (`previous`).
+     */
+    band?: (id: string) => string | undefined;
   } = {},
 ): LayeredGraph {
   const columnWidth = options.columnWidth ?? 300;
@@ -329,6 +354,8 @@ export function layeredLayout(
   const converges = (edge: LayoutEdge) => fanOut.get(family(edge)) === 1;
 
   const laneDepth = new Map<string, number>();
+  // The node whose band a lane runs through: the end its trunk belongs to.
+  const laneOwner = new Map<string, string>();
   const chains = new Map<
     string,
     { edge: LayoutEdge; chain: string[]; from: number }
@@ -343,6 +370,7 @@ export function layeredLayout(
       const owner = converges(edge) ? `>${edge.target}` : edge.source;
       const id = laneId(edge.group ?? "", owner, d);
       laneDepth.set(id, d);
+      laneOwner.set(id, converges(edge) ? edge.target : edge.source);
       lanes.push(id);
     }
     const chain = [edge.source, ...lanes, edge.target];
@@ -379,7 +407,14 @@ export function layeredLayout(
   const columnFor = (d: number) => columnOf.get(d) ?? d;
 
   let centres: Map<string, number>;
-  if (previous) {
+  let strips: Strip[] = [];
+  if (options.band && !previous) {
+    const band = options.band;
+    reduceCrossings(order, inner);
+    ({ centres, strips } = assignBands(order, inner, distance, heightOf, (id) =>
+      band(laneOwner.get(id) ?? id),
+    ));
+  } else if (previous) {
     centres = holdRows(order, inner, distance, previous, isLane);
   } else {
     reduceCrossings(order, inner);
@@ -500,7 +535,72 @@ export function layeredLayout(
       placement.set(id, { depth: depths[index], y: centres.get(id)! });
   });
 
-  return { nodes, routes, placement };
+  // Every band spans the whole graph, so they read as rows of one table.
+  const across = nodes
+    .filter((node) => !isBottom(node.id))
+    .map((node) => node.position.x);
+  const left = Math.min(...across) - BAND_PADDING;
+  const bands = strips.map((strip) => ({
+    ...strip,
+    x: left,
+    width: Math.max(...across) + nodeWidth + BAND_PADDING - left,
+  }));
+
+  return { nodes, routes, placement, bands };
+}
+
+type Strip = Omit<Band, "x" | "width">;
+
+/**
+ * [`assignRows`] a band at a time, each placed below the last, so no two share
+ * a height. Reorders `order` to match: columns stay sorted top to bottom.
+ */
+function assignBands(
+  order: string[][],
+  edges: { source: string; target: string }[],
+  distance: (above: string, below: string) => number,
+  heightOf: (id: string) => number,
+  bandOf: (id: string) => string | undefined,
+): { centres: Map<string, number>; strips: Strip[] } {
+  const bands = new Set(order.flat().map(bandOf));
+  // `undefined` is put first by hand: a sort leaves it last, whatever the
+  // comparator says.
+  const names: (string | undefined)[] = [...bands]
+    .filter((name) => name !== undefined)
+    .sort((a, b) => a.localeCompare(b));
+  if (bands.has(undefined)) names.unshift(undefined);
+  const sorted: string[][] = order.map(() => []);
+  const centres = new Map<string, number>();
+  const strips: Strip[] = [];
+  let top = 0;
+  for (const name of names) {
+    const columns = order.map((column) =>
+      column.filter((id) => bandOf(id) === name),
+    );
+    columns.forEach((column, index) => sorted[index].push(...column));
+    const rows = assignRows(
+      columns,
+      edges.filter(
+        (e) => bandOf(e.source) === name && bandOf(e.target) === name,
+      ),
+      distance,
+    );
+    const highest = Math.min(
+      ...[...rows].map(([id, y]) => y - heightOf(id) / 2),
+    );
+    const lowest = Math.max(
+      ...[...rows].map(([id, y]) => y + heightOf(id) / 2),
+    );
+    const above = BAND_PADDING + (name === undefined ? 0 : BAND_HEADER);
+    for (const [id, y] of rows) centres.set(id, y - highest + top + above);
+    const height = above + (lowest - highest) + BAND_PADDING;
+    if (name !== undefined) strips.push({ name, y: top, height });
+    top += height + BAND_GAP;
+  }
+  sorted.forEach((column, index) => {
+    order[index] = column;
+  });
+  return { centres, strips };
 }
 
 /**

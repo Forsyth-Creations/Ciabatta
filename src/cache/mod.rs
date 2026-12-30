@@ -38,6 +38,7 @@
 
 pub mod cargo;
 pub mod cli;
+pub mod comments;
 pub mod diff;
 pub mod graph;
 pub mod pulls;
@@ -193,6 +194,16 @@ pub struct CacheConfig {
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gitignore: Option<bool>,
+
+    /// Key source files on their code alone: see [`comments`]. Usually set
+    /// once for the whole repo, by `sha_without_comments` at the top of the
+    /// root config, which is what an unset one here takes. A step that reads
+    /// comments — a formatter's check, a documentation build — turns it off.
+    ///
+    /// Inputs only: an output is stored and restored, so its bytes count.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha_without_comments: Option<bool>,
 
     /// A Rust build's inputs and outputs, worked out by Cargo: see
     /// [`cargo`]. Added to whatever `inputs` and `outputs` say, never instead
@@ -575,13 +586,17 @@ impl CacheConfig {
     /// relative to `dir` — the one member whose files it is precisely the
     /// point of this build to read. `None` for a step belonging to the root.
     pub fn hash_inputs(&self, dir: &Path, own: Option<&str>) -> Result<Vec<FileHash>> {
-        self.inputs_matching(dir, own, true)
+        let read = match self.sha_without_comments.unwrap_or(false) {
+            true => Read::Code,
+            false => Read::Bytes,
+        };
+        self.inputs_matching(dir, own, read)
     }
 
     /// The files this build reads, listed but not hashed — see
     /// [`list_matching`].
     pub fn list_inputs(&self, dir: &Path, own: Option<&str>) -> Result<Vec<FileHash>> {
-        self.inputs_matching(dir, own, false)
+        self.inputs_matching(dir, own, Read::Nothing)
     }
 
     /// Record which sub-workspace this config's step belongs to — `None` or
@@ -618,14 +633,14 @@ impl CacheConfig {
             .transpose()
     }
 
-    fn inputs_matching(&self, dir: &Path, own: Option<&str>, hash: bool) -> Result<Vec<FileHash>> {
+    fn inputs_matching(&self, dir: &Path, own: Option<&str>, read: Read) -> Result<Vec<FileHash>> {
         let kept = self.kept_by_gitignore(dir)?;
         let mut files = matching(
             dir,
             &self.inputs,
             &self.input_exclude(dir, own),
             kept.as_deref(),
-            hash,
+            read,
         )?;
         // An upstream step's outputs, unfiltered by `gitignore` and by the
         // sibling-workspace exclusion: they are usually build output, often in
@@ -634,7 +649,13 @@ impl CacheConfig {
             let exclude = self.exclude.clone();
             let mut merged: BTreeMap<String, FileHash> =
                 files.drain(..).map(|f| (f.path.clone(), f)).collect();
-            for file in matching(dir, &self.upstream_outputs, &exclude, None, hash)? {
+            // Its bytes, comments and all: what a step wrote may be about to
+            // be packaged or served, not compiled.
+            let read = match read {
+                Read::Code => Read::Bytes,
+                read => read,
+            };
+            for file in matching(dir, &self.upstream_outputs, &exclude, None, read)? {
                 merged.entry(file.path.clone()).or_insert(file);
             }
             files = merged.into_values().collect();
@@ -659,7 +680,7 @@ impl CacheConfig {
             Some(kept) => kept,
             None => not_ignored(dir)?,
         };
-        let from_cargo = matching(dir, &resolved.inputs, &exclude, Some(&kept), hash)?;
+        let from_cargo = matching(dir, &resolved.inputs, &exclude, Some(&kept), read)?;
 
         let mut merged: BTreeMap<String, FileHash> =
             files.drain(..).map(|f| (f.path.clone(), f)).collect();
@@ -777,8 +798,14 @@ impl CacheConfig {
             return false;
         };
         let exclude = self.input_exclude(dir, own);
-        matching(dir, &[glob.to_string()], &exclude, kept.as_deref(), false)
-            .is_ok_and(|files| !files.is_empty())
+        matching(
+            dir,
+            &[glob.to_string()],
+            &exclude,
+            kept.as_deref(),
+            Read::Nothing,
+        )
+        .is_ok_and(|files| !files.is_empty())
     }
 
     /// The files this build writes, listed but not hashed.
@@ -973,7 +1000,8 @@ pub struct FileHash {
     /// the matcher refuses a pattern that reaches outside the root, because
     /// such a path escapes the artifact directory it is stored under.
     pub path: String,
-    /// Hex SHA-256 of the file's contents.
+    /// Hex SHA-256 of the file's contents — or, for an input keyed under
+    /// `sha_without_comments`, of what is left of them.
     ///
     /// Empty for a file that was *listed* rather than hashed — see
     /// [`list_matching`], which is what `ciabatta why --all` and the run summary
@@ -982,7 +1010,8 @@ pub struct FileHash {
     /// a stored manifest or a cache key, where it is the whole point.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,
-    /// Size in bytes, for reporting.
+    /// Size in bytes of what was hashed. Part of the key, being serialized
+    /// with it.
     pub size: u64,
 }
 
@@ -1001,6 +1030,23 @@ fn hash_file_now(path: &Path) -> Result<String> {
     Ok(hex(&hasher.finalize()))
 }
 
+/// The SHA-256 and size of a source file without its comments and blank lines
+/// — of the file as it is, when it isn't one [`comments`] can read.
+fn hash_code(path: &Path) -> Result<(String, u64)> {
+    if !comments::supports(path) {
+        let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+        return Ok((hash_file(path)?, size));
+    }
+    scope::hash_code(path.to_path_buf(), || {
+        let _timing = crate::diagnostics::detail("hash files without their comments");
+        let bytes =
+            std::fs::read(path).with_context(|| format!("Failed to read {}", path.display()))?;
+        let stripped = comments::strip(path, &bytes).map(String::into_bytes);
+        let hashed = stripped.unwrap_or(bytes);
+        Ok((hash_bytes(&hashed), hashed.len() as u64))
+    })
+}
+
 /// The SHA-256 of a byte string, hex encoded.
 pub fn hash_bytes(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
@@ -1010,6 +1056,17 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What a walk does with each file it matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// List it, without opening it.
+    Nothing,
+    /// Hash its contents.
+    Bytes,
+    /// Hash its code: see [`comments`].
+    Code,
 }
 
 /// Expand `patterns` against `dir` into the matching files, hashed and sorted
@@ -1032,7 +1089,7 @@ fn hex(bytes: &[u8]) -> String {
 /// an error: `outputs` legitimately match nothing before the first build, and
 /// an `inputs` pattern for an optional file is a normal thing to write.
 pub fn hash_matching(dir: &Path, patterns: &[String], exclude: &[String]) -> Result<Vec<FileHash>> {
-    matching(dir, patterns, exclude, None, true)
+    matching(dir, patterns, exclude, None, Read::Bytes)
 }
 
 /// The same expansion as [`hash_matching`], without reading a single byte.
@@ -1043,7 +1100,7 @@ pub fn hash_matching(dir: &Path, patterns: &[String], exclude: &[String]) -> Res
 /// print a count would make simply looking at the graph as expensive as
 /// building it. The `sha256` of each returned file is empty.
 pub fn list_matching(dir: &Path, patterns: &[String], exclude: &[String]) -> Result<Vec<FileHash>> {
-    matching(dir, patterns, exclude, None, false)
+    matching(dir, patterns, exclude, None, Read::Nothing)
 }
 
 /// Every file and directory under `dir` that git would not ignore, as
@@ -1220,14 +1277,14 @@ fn matching(
     patterns: &[String],
     exclude: &[String],
     kept: Option<&HashSet<String>>,
-    hash: bool,
+    read: Read,
 ) -> Result<Vec<FileHash>> {
     let filter = Filter {
         rules: vec![(Policy::Exclude, Excluder::new(dir, exclude))],
         kept,
     };
     let mut seen: BTreeMap<String, FileHash> = BTreeMap::new();
-    walk(dir, patterns, &filter, hash, &mut seen, None)?;
+    walk(dir, patterns, &filter, read, &mut seen, None)?;
     Ok(seen.into_values().collect())
 }
 
@@ -1237,13 +1294,13 @@ fn walk(
     dir: &Path,
     patterns: &[String],
     filter: &Filter<'_>,
-    hash: bool,
+    read: Read,
     seen: &mut BTreeMap<String, FileHash>,
     mut skipped: Option<&mut BTreeMap<String, ExcludedInput>>,
 ) -> Result<()> {
-    let _timing = crate::diagnostics::detail(match hash {
-        true => "match input and output patterns, hashing what they match",
-        false => "match input and output patterns, listing what they match",
+    let _timing = crate::diagnostics::detail(match read {
+        Read::Nothing => "match input and output patterns, listing what they match",
+        _ => "match input and output patterns, hashing what they match",
     });
     for pattern in patterns {
         let normalized = normalize_glob(pattern);
@@ -1283,7 +1340,7 @@ fn walk(
                     &base,
                     &tail,
                     filter,
-                    hash,
+                    read,
                     seen,
                     skipped.as_deref_mut(),
                 )?;
@@ -1294,7 +1351,7 @@ fn walk(
             .with_context(|| format!("Invalid cache pattern '{pattern}'"))?;
 
         for entry in entries.flatten() {
-            collect_into(dir, &entry, filter, hash, seen, skipped.as_deref_mut())?;
+            collect_into(dir, &entry, filter, read, seen, skipped.as_deref_mut())?;
         }
     }
     Ok(())
@@ -1350,7 +1407,7 @@ fn descend(
     at: &Path,
     tail: &Tail,
     filter: &Filter<'_>,
-    hash: bool,
+    read: Read,
     seen: &mut BTreeMap<String, FileHash>,
     mut skipped: Option<&mut BTreeMap<String, ExcludedInput>>,
 ) -> Result<()> {
@@ -1361,7 +1418,7 @@ fn descend(
         let rel = rel.to_string_lossy().replace('\\', "/");
         if !rel.is_empty() && filter.prunes(&rel) {
             // Records it as left out, and goes no further.
-            return collect_into(dir, at, filter, hash, seen, skipped);
+            return collect_into(dir, at, filter, read, seen, skipped);
         }
     }
     if let Tail::Path(tail) = tail
@@ -1369,7 +1426,7 @@ fn descend(
     {
         let pattern = format!("{}/{tail}", glob::Pattern::escape(at));
         for entry in glob::glob(&pattern)?.flatten() {
-            collect_into(dir, &entry, filter, hash, seen, skipped.as_deref_mut())?;
+            collect_into(dir, &entry, filter, read, seen, skipped.as_deref_mut())?;
         }
     }
     let entries = match std::fs::read_dir(at) {
@@ -1391,7 +1448,7 @@ fn descend(
             // One that is left out still goes, to be reported as such.
             && !(is_dir && tail.is_everything() && !leaves_out(dir, &child, filter))
         {
-            collect_into(dir, &child, filter, hash, seen, skipped.as_deref_mut())?;
+            collect_into(dir, &child, filter, read, seen, skipped.as_deref_mut())?;
         }
         if is_dir {
             descend(
@@ -1399,7 +1456,7 @@ fn descend(
                 &child,
                 tail,
                 filter,
-                hash,
+                read,
                 seen,
                 skipped.as_deref_mut(),
             )?;
@@ -1449,7 +1506,7 @@ fn collect_into(
     dir: &Path,
     path: &Path,
     filter: &Filter<'_>,
-    hash: bool,
+    read: Read,
     seen: &mut BTreeMap<String, FileHash>,
     mut skipped: Option<&mut BTreeMap<String, ExcludedInput>>,
 ) -> Result<()> {
@@ -1502,7 +1559,7 @@ fn collect_into(
             .collect();
         children.sort();
         for child in children {
-            collect_into(dir, &child, filter, hash, seen, skipped.as_deref_mut())?;
+            collect_into(dir, &child, filter, read, seen, skipped.as_deref_mut())?;
         }
         return Ok(());
     }
@@ -1510,16 +1567,17 @@ fn collect_into(
     if rel.is_empty() || !path.is_file() || seen.contains_key(&rel) {
         return Ok(());
     }
-    let size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    let on_disk = || path.metadata().map(|m| m.len()).unwrap_or(0);
+    let (sha256, size) = match read {
+        Read::Nothing => (String::new(), on_disk()),
+        Read::Bytes => (hash_file(path)?, on_disk()),
+        Read::Code => hash_code(path)?,
+    };
     seen.insert(
         rel.clone(),
         FileHash {
             path: rel,
-            sha256: if hash {
-                hash_file(path)?
-            } else {
-                String::new()
-            },
+            sha256,
             size,
         },
     );
@@ -1694,7 +1752,7 @@ impl CacheConfig {
             dir,
             &self.inputs,
             &filter,
-            false,
+            Read::Nothing,
             &mut seen,
             Some(&mut skipped),
         )?;
@@ -2841,6 +2899,49 @@ mod tests {
         );
     }
 
+    /// The point of `sha_without_comments`: the inputs — path, hash and size,
+    /// all of which are in the key — don't move when only comments do.
+    #[test]
+    fn a_comment_does_not_move_inputs_keyed_on_their_code() {
+        let dir = scratch("nocomments");
+        write(&dir, "src/a.rs", "fn a() {}\n");
+        write(&dir, "src/notes.txt", "// a\n");
+        write(&dir, "gen/b.rs", "fn b() {}\n");
+        let bytes = CacheConfig {
+            enabled: Some(true),
+            inputs: vec!["src".into()],
+            upstream_outputs: vec!["gen".into()],
+            ..Default::default()
+        };
+        let code = CacheConfig {
+            sha_without_comments: Some(true),
+            ..bytes.clone()
+        };
+        let of = |config: &CacheConfig| config.hash_inputs(&dir, None).unwrap();
+        assert_eq!(of(&code), of(&bytes), "nothing to take out yet");
+
+        let (code_before, bytes_before) = (of(&code), of(&bytes));
+        write(&dir, "src/a.rs", "// What a is for.\n\nfn a() {} // a\n");
+        assert_eq!(of(&code), code_before);
+        assert_ne!(of(&bytes), bytes_before);
+        // Asked for both ways within one plan, each gets its own answer.
+        scope::planning(|| assert_ne!(of(&code), of(&bytes)));
+
+        write(&dir, "src/a.rs", "fn a() { b() }\n");
+        assert_ne!(of(&code), code_before);
+
+        // What isn't source, and what an earlier step wrote, count in full.
+        write(&dir, "src/a.rs", "fn a() {}\n");
+        assert_eq!(of(&code), code_before);
+        write(&dir, "src/notes.txt", "// b\n");
+        assert_ne!(of(&code), code_before);
+        write(&dir, "src/notes.txt", "// a\n");
+        write(&dir, "gen/b.rs", "fn b() {} // b\n");
+        assert_ne!(of(&code), code_before);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn caching_is_off_until_it_is_asked_for() {
         let off = CacheConfig::default();
@@ -3267,7 +3368,8 @@ mod tests {
                 let mut expected = BTreeMap::new();
                 let full = root.join(pattern);
                 for path in glob::glob(full.to_str().unwrap()).unwrap().flatten() {
-                    collect_into(&root, &path, &filter, false, &mut expected, None).unwrap();
+                    collect_into(&root, &path, &filter, Read::Nothing, &mut expected, None)
+                        .unwrap();
                 }
                 let expected: Vec<String> = expected.into_keys().collect();
                 let found: Vec<String> = list_matching(&root, &[pattern.into()], &exclude)

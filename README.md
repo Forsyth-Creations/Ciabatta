@@ -1504,7 +1504,8 @@ ciabatta build --authoritative
 ```
 
 Every step runs in its own directory containing the files it declared under
-`cache.inputs` and nothing else, laid out the way the project root is — so a
+`cache.inputs`, the declared outputs of the steps it `needs`, and nothing else,
+laid out the way the project root is — so a
 path that reaches sideways (`../schemas/*.json`) or writes upward
 (`../dist/thing.vsix`) still resolves. A step that reads something it never
 declared doesn't find it and fails, right now, instead of being handed a stale

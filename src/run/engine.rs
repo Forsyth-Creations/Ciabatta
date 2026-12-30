@@ -298,7 +298,8 @@ pub async fn execute(
                         .send(ProgressUpdate::Log(
                             name.to_string(),
                             "authoritative: every step runs against only its declared \
-                             cache.inputs, and the cache is bypassed so none is skipped"
+                             cache.inputs and what the steps it needs produced, and the \
+                             cache is bypassed so none is skipped"
                                 .to_string(),
                         ))
                         .await;
@@ -879,20 +880,25 @@ async fn run_dag(
                 }
                 if let Some(sandbox) = sandbox.as_ref() {
                     let _ = tx
-                        .send(ProgressUpdate::Log(
-                            workflow.to_string(),
-                            match sandbox.linked {
-                                0 => format!(
-                                    "{}: isolated with {} declared input file(s)",
-                                    step.name, sandbox.staged
-                                ),
-                                linked => format!(
-                                    "{}: isolated with {} declared input file(s), plus {} \
-                                     unvouched-for path(s) from --sandbox-also",
-                                    step.name, sandbox.staged, linked
-                                ),
-                            },
-                        ))
+                        .send(ProgressUpdate::Log(workflow.to_string(), {
+                            let mut line = format!(
+                                "{}: isolated with {} declared input file(s)",
+                                step.name, sandbox.staged
+                            );
+                            if sandbox.upstream > 0 {
+                                line.push_str(&format!(
+                                    ", {} file(s) from the steps it needs",
+                                    sandbox.upstream
+                                ));
+                            }
+                            if sandbox.linked > 0 {
+                                line.push_str(&format!(
+                                    ", plus {} unvouched-for path(s) from --sandbox-also",
+                                    sandbox.linked
+                                ));
+                            }
+                            line
+                        }))
                         .await;
                 }
 
@@ -928,7 +934,7 @@ async fn run_dag(
                         root,
                         &run_env,
                         dry_run,
-                        sandbox.as_ref().map(|s| s.dir.as_path()),
+                        sandbox.as_ref().map(|s| s.cwd.as_path()),
                         // Something has to make the action killable, even for
                         // a run nobody else can stop.
                         cancel.or(kill.as_ref()),
@@ -2413,6 +2419,62 @@ mod tests {
         .await;
         drop(tx);
         (result, collector.await.unwrap())
+    }
+
+    /// The whole way through, from files on disk: a package's step reads its own
+    /// files by the paths it uses in an ordinary run, and its output comes back.
+    #[tokio::test]
+    async fn an_authoritative_step_runs_in_its_own_package() {
+        let root = std::env::temp_dir().join(format!("ciab_auth_cwd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |path: &str, text: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        write(".ciabatta/ciabatta.yaml", "workspace:\n  name: root\n");
+        write("pkg/.ciabatta/ciabatta.yaml", "workspace:\n  name: pkg\n");
+        write("pkg/in.txt", "hello");
+        write(
+            "pkg/.ciabatta/workflows/build.yaml",
+            "cache:\n  enabled: true\n  inputs: [pkg/in.txt]\n  outputs: [pkg/out.txt]\n\
+             steps:\n  - name: copy\n    run: cat in.txt > out.txt\n",
+        );
+        let (workspace, graph) =
+            crate::workspace::graph::prepare(&root, "build", &Default::default()).unwrap();
+        let resolved = crate::workspace::graph::into_run(graph).unwrap();
+        let ctl = RunCtl {
+            authoritative: true,
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(256);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        let result = run_graph(
+            &resolved,
+            "build",
+            &CiabattaConfig::default(),
+            &workspace.root,
+            &crate::run::PreparedEnv {
+                env: std::env::vars().collect(),
+                ..Default::default()
+            },
+            false,
+            &ctl,
+            &tx,
+            None,
+            None,
+            None,
+        )
+        .await;
+        drop(tx);
+        drain.await.unwrap();
+        result.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("pkg/out.txt")).unwrap(),
+            "hello"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// Which steps finished, and whether each succeeded.

@@ -1950,7 +1950,7 @@ cache:
           An <C>inputs</C> list that is missing a file is worse than no list at
           all: the step gets a cache hit it didn&apos;t earn. There is a flag
           that finds those, by running each step against <em>only</em> what it
-          declared:
+          declared: its inputs, and the outputs of the steps it <C>needs</C>.
         </P>
         <Pre>{`ciabatta build --authoritative`}</Pre>
         <P>

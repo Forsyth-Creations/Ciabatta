@@ -19,6 +19,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import ErrorOutlineIcon from "@mui/icons-material/ErrorOutline";
+import ExpandLessIcon from "@mui/icons-material/ExpandLess";
+import ExpandMoreIcon from "@mui/icons-material/ExpandMore";
 import SearchIcon from "@mui/icons-material/Search";
 import {
   Alert,
@@ -180,6 +182,27 @@ function firstFailure(builds: Build[]): string | null {
   return null;
 }
 
+/**
+ * A job's runs, split into its own and those its steps started.
+ *
+ * A step can run `ciabatta build …` itself. That run carries the job's number
+ * too, and reports its own flow, much of which the job's graph already has. It
+ * is told apart by when it started: while an earlier run was still going.
+ */
+function splitRuns(builds: Build[]): { own: Build[]; nested: Build[] } {
+  const own: Build[] = [];
+  const nested: Build[] = [];
+  // Oldest first, which is how the cache lists them.
+  for (const b of builds) {
+    const start = Date.parse(b.started_at);
+    const inside = own.some(
+      (o) => o.outcome === "running" || start < Date.parse(o.finished_at),
+    );
+    (inside ? nested : own).push(b);
+  }
+  return { own, nested };
+}
+
 export function JobPage({
   id,
   initialStep,
@@ -191,10 +214,12 @@ export function JobPage({
 }) {
   const [job, setJob] = useState<Job | null>(null);
   const [raw, setRaw] = useState<string[]>([]);
-  // The records the run reported, one per workflow: the flow it ran.
+  // The records reported under this job's number: the flow it ran, and those of
+  // any runs its steps started.
   const [builds, setBuilds] = useState<Build[]>([]);
   const [selected, setSelected] = useState<string | null>(initialStep ?? null);
   const [folded, setFolded] = useState(rememberedFold);
+  const [showNested, setShowNested] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // Whether a selection came from a person; until one does, a failure that
   // shows up picks itself.
@@ -263,6 +288,37 @@ export function JobPage({
   const step = allSteps.find((s) => s.name === selected) ?? null;
   const build = builds.find((b) => b.steps.some((s) => s.name === selected));
   const running = job !== null && !isDone(job.state);
+  const { own, nested } = useMemo(() => splitRuns(builds), [builds]);
+  // A selected step that only a nested run has (a link to it, or a failure)
+  // needs that run's graph on the page.
+  const nestedOpen =
+    showNested || (build !== undefined && nested.includes(build));
+
+  const graph = (b: Build, small: boolean) => (
+    <Box key={b.id}>
+      {small && (
+        <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>
+          <Mono>{b.workflow}</Mono>
+        </Typography>
+      )}
+      {/* The same graph the Builds page and the daemon's run page draw, with
+          the selected step outlined. A page of its own gives it room; the
+          canvas's own control takes it full screen. */}
+      <StepGraph
+        height={
+          small ? "clamp(220px, 34vh, 420px)" : "clamp(280px, 46vh, 620px)"
+        }
+        onStepClick={(name) => select(name === selected ? null : name)}
+        focus={selected}
+        fold={folded}
+        steps={shown(b.steps).map((s) => ({
+          ...graphStep(s),
+          highlight: s.name === selected,
+          group: workflowOf(s.name),
+        }))}
+      />
+    </Box>
+  );
 
   return (
     <Stack spacing={2} sx={{ pt: 2 }}>
@@ -361,33 +417,26 @@ export function JobPage({
           </Typography>
         </Stack>
       )}
-      {builds.map((b) => (
-        <Box key={b.id}>
-          {builds.length > 1 && (
-            <Typography variant="body2" sx={{ fontWeight: 600, mb: 0.5 }}>
-              <Mono>{b.workflow}</Mono>
-            </Typography>
-          )}
-          {/* The same graph the Builds page and the daemon's run page draw,
-              with the selected step outlined. A page of its own gives it
-              room; the canvas's own control takes it full screen. */}
-          <StepGraph
-            height={
-              builds.length > 1
-                ? "clamp(220px, 34vh, 420px)"
-                : "clamp(280px, 46vh, 620px)"
-            }
-            onStepClick={(name) => select(name === selected ? null : name)}
-            focus={selected}
-            fold={folded}
-            steps={shown(b.steps).map((s) => ({
-              ...graphStep(s),
-              highlight: s.name === selected,
-              group: workflowOf(s.name),
-            }))}
-          />
+      {own.map((b) => graph(b, own.length > 1))}
+      {nested.length > 0 && (
+        <Box>
+          <Button
+            size="small"
+            aria-expanded={nestedOpen}
+            startIcon={nestedOpen ? <ExpandLessIcon /> : <ExpandMoreIcon />}
+            onClick={() => {
+              // Closing it with one of its steps selected lets go of the step,
+              // which would otherwise hold it open.
+              if (nestedOpen && build && nested.includes(build)) select(null);
+              setShowNested(!nestedOpen);
+            }}
+          >
+            {nestedOpen ? "Hide" : "Show"} {nested.length} ciabatta run
+            {nested.length === 1 ? "" : "s"} started by this job&apos;s steps
+          </Button>
         </Box>
-      ))}
+      )}
+      {nestedOpen && nested.map((b) => graph(b, true))}
       {running && builds.length === 0 && (
         <Typography variant="body2" color="text.secondary">
           The flowchart appears once the run has started.

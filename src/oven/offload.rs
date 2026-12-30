@@ -555,6 +555,9 @@ async fn finish(remote: &Remote, job: &Job) -> Result<()> {
     }
 }
 
+/// Outputs downloaded at once.
+const DOWNLOADS_AT_ONCE: usize = 16;
+
 /// Download a job's outputs under the offload directory.
 pub async fn fetch_outputs(remote: &Remote, job: &Job) -> Result<()> {
     if job.outputs.is_empty() {
@@ -565,30 +568,39 @@ pub async fn fetch_outputs(remote: &Remote, job: &Job) -> Result<()> {
         return Ok(());
     }
     let base = super::output_dir(&remote.offload_dir, job.id);
-    for output in &job.outputs {
-        let relative = super::safe_output_path(&output.path)?;
-        let encoded: Vec<String> = output
-            .path
-            .split('/')
-            .map(super::executor::url_encode)
-            .collect();
-        let bytes = remote
-            .client
-            .get_bytes(&format!(
-                "/api/oven/jobs/{}/outputs/{}",
-                job.id,
-                encoded.join("/")
-            ))
-            .await
-            .with_context(|| format!("Failed to download {}", output.path))?;
-        let target = base.join(relative);
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create {}", parent.display()))?;
+    use futures::{StreamExt, TryStreamExt};
+    // Several at once: a job can have thousands of small files, and one at a
+    // time each waits out a round trip.
+    futures::stream::iter(job.outputs.iter().map(|output| {
+        let base = &base;
+        async move {
+            let relative = super::safe_output_path(&output.path)?;
+            let encoded: Vec<String> = output
+                .path
+                .split('/')
+                .map(super::executor::url_encode)
+                .collect();
+            let bytes = remote
+                .client
+                .get_bytes(&format!(
+                    "/api/oven/jobs/{}/outputs/{}",
+                    job.id,
+                    encoded.join("/")
+                ))
+                .await
+                .with_context(|| format!("Failed to download {}", output.path))?;
+            let target = base.join(relative);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("Failed to create {}", parent.display()))?;
+            }
+            std::fs::write(&target, bytes)
+                .with_context(|| format!("Failed to write {}", target.display()))
         }
-        std::fs::write(&target, bytes)
-            .with_context(|| format!("Failed to write {}", target.display()))?;
-    }
+    }))
+    .buffer_unordered(DOWNLOADS_AT_ONCE)
+    .try_collect::<()>()
+    .await?;
     let shown = base
         .strip_prefix(&remote.root)
         .unwrap_or(&base)

@@ -5430,6 +5430,12 @@ Offloaded as job 31 — deploy at 9b1e0c47aa21 on galileo
   12/out/app            # ciabatta build --offload
   13/out/app            # ciabatta build --offload -e MODE=debug`}</Pre>
         <P>
+          Outputs travel 16 at a time, and the job&apos;s log says how far they
+          have got. An upload that fails or stalls is tried again, and
+          cancelling works at this point too: the job ends as cancelled, and its
+          message says how the run itself went.
+        </P>
+        <P>
           A step without declared outputs still runs; nothing of it comes back.
           The run sees its number as <C>CIABATTA_EXECUTION_NUMBER</C>, for a
           step that wants to name what it builds after it too. Move the folder
@@ -5450,7 +5456,9 @@ workspace:
           draws the flowchart of its run (the same graph the Builds page shows),
           and it moves as the run does: an offloaded run sends its build record
           as each step starts and finishes, at most once a second, and the
-          finished record replaces it at the end. A run still going isn&apos;t
+          finished record replaces it at the end. When a step runs{" "}
+          <C>ciabatta build</C> or the like itself, that run&apos;s own
+          flowchart is behind a button below the job&apos;s. A run still going isn&apos;t
           listed on the Builds page until it ends. The Executors list shows the
           ciabatta each executor runs, which it reports with every poll for
           work, so it is right again within a minute of an upgrade.

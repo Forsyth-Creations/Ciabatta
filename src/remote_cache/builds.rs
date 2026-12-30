@@ -478,8 +478,9 @@ impl Store {
             .find(|r| r.id == id)
     }
 
-    /// The builds offloaded job `job` reported, oldest first — one per
-    /// workflow it ran.
+    /// The builds reported under offloaded job `job`, oldest first: the run its
+    /// executor started, then any its steps started themselves (`ciabatta
+    /// build` in a step's command), which inherit the job's number.
     pub fn for_job(&self, project: &str, job: u32) -> Vec<BuildRecord> {
         let mut found: Vec<BuildRecord> = read_lines(&self.path(project))
             .into_iter()

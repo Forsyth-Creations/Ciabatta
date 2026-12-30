@@ -377,6 +377,9 @@ pub struct CreatePayload {
     /// "run again" waits its turn like any other.
     #[serde(default, skip_serializing)]
     start_anyway: bool,
+    /// `--jobs`: how many steps may run at once. Kept with the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    jobs: Option<usize>,
     /// `--respawn`: watch the steps' cache inputs and restart what changes,
     /// until the run is stopped. Kept with the run, so "run again" watches too.
     #[serde(default, skip_serializing_if = "crate::format::is_false")]
@@ -807,6 +810,7 @@ async fn start(
         cancel: Some(cancel),
         force: payload.force,
         start_anyway: payload.start_anyway,
+        jobs: payload.jobs,
         respawn: payload.respawn,
         resume,
         ..Default::default()

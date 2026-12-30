@@ -636,6 +636,13 @@ async fn run_dag(
     // They used to run one after another even when nothing connected them,
     // which made a wide graph exactly as slow as a tall one.
     let jobs = ctl.jobs();
+    // Unless somebody chose that number, only steps that are working count
+    // against it: a dev server that is up and waiting takes no core.
+    let fixed = ctl.fixed_jobs().is_some();
+    let mut meter = super::idle::Meter::default();
+    let mut commands: HashMap<&str, super::idle::Command> = HashMap::new();
+    let mut idle: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut said_idle = false;
     // Credentials each `assume_role` step took on, by step name, for the
     // steps that need it. Declared before `in_flight`, whose futures read it.
     let provided: std::sync::Mutex<HashMap<String, super::assume::Provided>> =
@@ -666,7 +673,7 @@ async fn run_dag(
         // from the cache satisfies its dependents without running — and they
         // may be able to start right now, too.
         let mut progressed = true;
-        while progressed && !stopped && fatal.is_none() && in_flight.len() < jobs {
+        while progressed && !stopped && fatal.is_none() && in_flight.len() - idle.len() < jobs {
             progressed = false;
 
             // A step is ready when it is Pending, not a recovery node, and all
@@ -706,7 +713,7 @@ async fn run_dag(
             };
 
             for step in ready {
-                if in_flight.len() >= jobs {
+                if in_flight.len() - idle.len() >= jobs {
                     break;
                 }
                 if ctl.cancel.as_ref().is_some_and(|c| c.is_stopped()) {
@@ -925,6 +932,8 @@ async fn run_dag(
                 if let Some(kill) = &kill {
                     kills.insert(step.name.as_str(), kill.clone());
                 }
+                let command = super::idle::Command::default();
+                commands.insert(step.name.as_str(), command.clone());
                 in_flight.push(async move {
                     let started = std::time::Instant::now();
                     let action = run_step_action(
@@ -941,6 +950,7 @@ async fn run_dag(
                         provided,
                         tx,
                     );
+                    let action = super::idle::following(command, action);
                     let outcome = match &kill {
                         None => action.await,
                         Some(kill) => tokio::select! {
@@ -954,13 +964,50 @@ async fn run_dag(
         }
 
         // ── wait for something to finish ────────────────────────────────────
+        // Steps that could start now, but for the limit. Not when a greedy step
+        // is holding them back: that is what it is for.
+        let held_back = match stopped
+            || fatal.is_some()
+            || in_flight.len() - idle.len() < jobs
+            // With a limit somebody chose, looking only ever leads to saying so.
+            || (fixed && said_idle)
+        {
+            true => 0,
+            false => {
+                let ready = resolved.steps.iter().filter(|s| {
+                    !s.recover
+                        && state.get(s.name.as_str()) == Some(&StepState::Pending)
+                        && s.needs
+                            .iter()
+                            .all(|dep| state.get(dep.as_str()).is_some_and(|st| st.satisfied()))
+                });
+                let greedy = resolved
+                    .steps
+                    .iter()
+                    .any(|s| s.greedy && state.get(s.name.as_str()) == Some(&StepState::Running));
+                match greedy || ready.clone().any(|s| s.greedy) {
+                    true => 0,
+                    false => ready.count(),
+                }
+            }
+        };
+        let look = async {
+            match held_back {
+                0 => std::future::pending().await,
+                _ => tokio::time::sleep(super::idle::SAMPLE_EVERY).await,
+            }
+        };
+
         let waiting = crate::diagnostics::phase("wait for steps to run");
         let wake = match respawn.as_deref_mut() {
-            None => match futures::StreamExt::next(&mut in_flight).await {
-                Some(done) => Wake::Done(done),
-                // Nothing running and nothing more could start: the graph is
-                // done, or what's left is blocked behind a failure.
-                None => break,
+            None => tokio::select! {
+                done = futures::StreamExt::next(&mut in_flight) => match done {
+                    Some(done) => Wake::Done(done),
+                    // Nothing running and nothing more could start: the graph
+                    // is done, or what's left is blocked behind a failure.
+                    None => break,
+                },
+                () = look => Wake::Look,
             },
             // `--respawn`: the graph settling isn't the end. Wait for a step
             // to finish, a watched file to change, or the run to be stopped.
@@ -1002,6 +1049,7 @@ async fn run_dag(
                         Wake::Done(done)
                     }
                     changes = watcher.changes(quiet) => Wake::Changed(changes),
+                    () = look => Wake::Look,
                     () = stop, if !stopped => Wake::Stop,
                 }
             }
@@ -1009,6 +1057,33 @@ async fn run_dag(
         drop(waiting);
         let (step, sandbox, took, outcome) = match wake {
             Wake::Done(done) => done,
+            Wake::Look => {
+                let quiet = meter.sample(&commands).await;
+                if !quiet.is_empty() && !said_idle {
+                    said_idle = true;
+                    let line = match fixed {
+                        false => format!(
+                            "{} running step(s) are idle and don't count towards the limit of \
+                             {jobs}, so more can start",
+                            quiet.len()
+                        ),
+                        true => format!(
+                            "{held_back} step(s) are waiting for others to finish, and {} of those \
+                             running are idle. They all count, because the limit was set to {jobs} \
+                             (--jobs or CIABATTA_JOBS): raise it, or leave it out to have only \
+                             busy steps count",
+                            quiet.len()
+                        ),
+                    };
+                    let _ = tx
+                        .send(ProgressUpdate::Log(workflow.to_string(), line))
+                        .await;
+                }
+                if !fixed {
+                    idle = quiet;
+                }
+                continue;
+            }
             Wake::Stop => {
                 stopped = true;
                 continue;
@@ -1091,6 +1166,8 @@ async fn run_dag(
             }
         };
         kills.remove(step.name.as_str());
+        commands.remove(step.name.as_str());
+        idle.remove(step.name.as_str());
         if let Some(session) = cache.as_deref_mut() {
             session.tree_changed();
         }
@@ -1367,6 +1444,9 @@ enum Wake<T> {
     Changed(Vec<super::respawn::Change>),
     /// The run was asked to stop while nothing was running.
     Stop,
+    /// Steps are held back by the limit: time to see which running ones are
+    /// idle.
+    Look,
 }
 
 /// Marker error for a step `--respawn` cut short to run it again.
@@ -2386,6 +2466,8 @@ mod tests {
             force: false,
             cancel,
             jobs,
+            // Two, for the tests that leave the limit to the machine.
+            cores: Some(2),
             start_anyway: false,
             respawn: respawn.is_some(),
         };
@@ -2642,6 +2724,59 @@ mod tests {
     /// Each waits for the other to have started, so this only passes if they
     /// are genuinely in flight together: run one after the other, the first
     /// would wait for a sibling that never starts, and time out.
+    /// Two servers fill a limit of two and never finish by themselves: they
+    /// wait for the third step, which only runs if they stop counting.
+    #[tokio::test]
+    async fn idle_steps_make_room_for_the_ones_waiting() {
+        let root = std::env::temp_dir().join(format!("ciab_idle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let server = |name: &str| {
+            let mut s = step(name, "while [ ! -f go ]; do sleep 1; done");
+            s.timeout = Some("60s".into());
+            s
+        };
+        let (result, updates) = drive_jobs(
+            vec![server("web"), server("api"), step("third", "touch go")],
+            &root,
+            None,
+            None,
+            None,
+        )
+        .await;
+        result.unwrap();
+        let said = updates.iter().any(
+            |u| matches!(u, ProgressUpdate::Log(_, line) if line.contains("idle and don't count")),
+        );
+        assert!(said, "the run says why it went over the limit");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A limit somebody chose is kept to, and the run says what is waiting.
+    #[tokio::test]
+    async fn a_chosen_limit_counts_idle_steps_too() {
+        let root = std::env::temp_dir().join(format!("ciab_fixed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let (result, updates) = drive_jobs(
+            vec![
+                step("server", "sleep 7; touch done"),
+                step("second", "test -f done"),
+            ],
+            &root,
+            None,
+            Some(1),
+            None,
+        )
+        .await;
+        result.unwrap();
+        let said = updates.iter().any(
+            |u| matches!(u, ProgressUpdate::Log(_, line) if line.contains("1 step(s) are waiting")),
+        );
+        assert!(said);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[tokio::test]
     async fn independent_steps_run_side_by_side() {
         let root = std::env::temp_dir().join(format!("ciab_parallel_{}", std::process::id()));

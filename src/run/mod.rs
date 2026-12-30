@@ -16,6 +16,7 @@ pub mod engine;
 pub mod envdeps;
 pub mod filter;
 pub mod history;
+pub mod idle;
 pub mod input;
 pub mod isolate;
 pub mod release;

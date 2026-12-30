@@ -379,7 +379,7 @@ dependencies = [
 
 [[package]]
 name = "ciabatta"
-version = "0.12.6"
+version = "0.12.7"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -427,6 +427,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

@@ -1672,12 +1672,16 @@ fn spawn_locally(
     let command = command.to_string();
     let cwd = cwd.to_path_buf();
     let name = step.name.clone();
+    let spawn = registry::Spawn {
+        kill_on_drop: true,
+        tty: step.tty,
+    };
     tokio::spawn(async move {
         let mut log: Vec<String> = Vec::new();
         {
             let mut sink = LogSink::streaming(&mut log, line_tx);
             if let Err(err) =
-                registry::run_shell_command_opts(&command, &cwd, &env, true, &mut sink).await
+                registry::run_shell_command_opts(&command, &cwd, &env, spawn, &mut sink).await
             {
                 sink.push(format!("background step '{name}' ended: {err}"));
             }
@@ -1951,6 +1955,7 @@ async fn recover<'a>(
             &step_cwd(failed, root),
             env_vars,
             dry_run,
+            false,
             None,
             ctl.cancel.as_ref(),
             &mut sink,
@@ -2190,6 +2195,7 @@ async fn run_step_action(
                         &cwd,
                         env_vars,
                         dry_run,
+                        step.tty,
                         limit,
                         cancel,
                         &mut sink,
@@ -2258,6 +2264,7 @@ async fn run_action(
     cwd: &Path,
     env_vars: &HashMap<String, String>,
     dry_run: bool,
+    tty: bool,
     limit: Option<std::time::Duration>,
     cancel: Option<&std::sync::Arc<crate::runner::Cancel>>,
     sink: &mut LogSink<'_>,
@@ -2290,8 +2297,11 @@ async fn run_action(
     // `kill_on_drop` is what makes both the timeout and the stop button real:
     // dropping the future has to take the child with it, or a "killed" step
     // would keep running with nothing left watching it.
-    let killable = limit.is_some() || cancel.is_some();
-    let action = registry::run_shell_command_opts(&command, cwd, env_vars, killable, sink);
+    let spawn = registry::Spawn {
+        kill_on_drop: limit.is_some() || cancel.is_some(),
+        tty,
+    };
+    let action = registry::run_shell_command_opts(&command, cwd, env_vars, spawn, sink);
 
     let timed = async {
         match limit {

@@ -290,6 +290,14 @@ pub struct RunStep {
     #[serde(default)]
     #[serde(skip_serializing_if = "crate::format::is_false")]
     pub greedy: bool,
+    /// Give the command a terminal to print to, rather than a pipe. For a tool
+    /// that leaves something out when it sees a pipe: `expo start` only prints
+    /// its QR code to a terminal. Its input stays empty. Off by default,
+    /// because many tools swap plain lines for progress bars in one. No effect
+    /// on Windows.
+    #[serde(default)]
+    #[serde(skip_serializing_if = "crate::format::is_false")]
+    pub tty: bool,
 
     // ─── Phase & placement ──────────────────────────────────────────────────
     /// The special, identifiable phase this step belongs to: `setup`, `build`,

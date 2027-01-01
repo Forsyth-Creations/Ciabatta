@@ -4,6 +4,8 @@ pub mod docker;
 pub mod ecr;
 pub mod nexus;
 pub mod process;
+#[cfg(unix)]
+mod pty;
 pub mod s3;
 
 use crate::color;
@@ -193,6 +195,8 @@ const AFTER_EXIT: std::time::Duration = std::time::Duration::from_secs(1);
 /// the background process from dying of a closed pipe the next time it writes.
 async fn stream_child_output(
     mut child: tokio::process::Child,
+    // What it prints to instead of its pipes, for a command with a terminal.
+    terminal: Option<Terminal>,
     cmd: &str,
     sink: &mut LogSink<'_>,
 ) -> Result<std::process::ExitStatus> {
@@ -208,6 +212,12 @@ async fn stream_child_output(
     if let Some(err) = child.stderr.take() {
         tokio::spawn(read_pipe(err, Pipe::Err, tx.clone()));
     }
+    #[cfg(unix)]
+    if let Some(terminal) = terminal {
+        tokio::spawn(read_pipe(terminal, Pipe::Out, tx.clone()));
+    }
+    #[cfg(not(unix))]
+    let _ = terminal;
     drop(tx);
 
     let pid = child.id();
@@ -278,6 +288,12 @@ async fn stream_child_output(
     );
     Ok(status.expect("only reached once the child has exited"))
 }
+
+/// Our end of a command's terminal, where there are such things.
+#[cfg(unix)]
+type Terminal = pty::Output;
+#[cfg(not(unix))]
+type Terminal = std::convert::Infallible;
 
 /// Shared options for a registry operation.
 pub struct RegistryOpOptions<'a> {
@@ -619,11 +635,20 @@ pub async fn run_shell_command(
     env_vars: &HashMap<String, String>,
     sink: &mut LogSink<'_>,
 ) -> Result<()> {
-    run_shell_command_opts(cmd, cwd, env_vars, false, sink).await
+    run_shell_command_opts(cmd, cwd, env_vars, Spawn::default(), sink).await
 }
 
-/// [`run_shell_command`], plus control over what happens to the command when
-/// the returned future is dropped.
+/// How a command is started.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spawn {
+    /// Take the command, and everything it started, down with the future.
+    pub kill_on_drop: bool,
+    /// Give it a terminal to print to, not a pipe (`tty: true`). See [`pty`].
+    pub tty: bool,
+}
+
+/// [`run_shell_command`], plus control over how the command is started, and
+/// what happens to it when the returned future is dropped.
 ///
 /// `kill_on_drop` matters for the two ways a run can walk away from a command
 /// that is still going: a step whose `timeout` expired, and a background task
@@ -634,7 +659,7 @@ pub async fn run_shell_command_opts(
     cmd: &str,
     cwd: &Path,
     env_vars: &HashMap<String, String>,
-    kill_on_drop: bool,
+    Spawn { kill_on_drop, tty }: Spawn,
     sink: &mut LogSink<'_>,
 ) -> Result<()> {
     use std::process::Stdio;
@@ -662,6 +687,35 @@ pub async fn run_shell_command_opts(
         command.env(key, path);
     }
 
+    #[cfg(unix)]
+    let terminal = match tty {
+        true => {
+            let (ours, theirs) = pty::open().context("Failed to open a terminal for the step")?;
+            command.stdout(theirs.try_clone()?).stderr(theirs);
+            // What it may draw with, whatever ciabatta's own is. Seeing a terminal, it
+            // would use colour even in a run that shows none: some tools go by
+            // `NO_COLOR`, others only by the kind of terminal.
+            let plain = !color::enabled() && !env_vars.contains_key("FORCE_COLOR");
+            let term = env_vars.get("TERM").map(String::as_str);
+            if plain {
+                command.env("NO_COLOR", "1").env("TERM", "dumb");
+            } else if matches!(term, None | Some("" | "dumb")) {
+                command.env("TERM", "xterm-256color");
+            }
+            Some(ours)
+        }
+        false => None,
+    };
+    #[cfg(not(unix))]
+    let terminal = None;
+    #[cfg(not(unix))]
+    if tty {
+        sink.push(
+            "note: `tty: true` has no effect on this system; running without a terminal"
+                .to_string(),
+        );
+    }
+
     // Tokio's `kill_on_drop` signals only the pid it spawned, which is never
     // enough on its own — see [`ProcessGroup`]. On Windows it's actively
     // harmful: `taskkill /T` finds the tree by walking parent pids, so
@@ -673,7 +727,19 @@ pub async fn run_shell_command_opts(
     // Lead a new process group, so abandoning the command can take everything
     // it spawned with it rather than just the shell.
     #[cfg(unix)]
-    if kill_on_drop {
+    if tty {
+        // A new session leads a new group too. It also leaves our own terminal
+        // behind, so a tool that has one to print to doesn't go on to read
+        // keys from ours.
+        // SAFETY: `setsid` is async-signal-safe, and it is the only call made
+        // between fork and exec.
+        unsafe {
+            command.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+    } else if kill_on_drop {
         command.process_group(0);
     }
 
@@ -684,11 +750,15 @@ pub async fn run_shell_command_opts(
         )
     })?;
 
+    // It holds the command's end of the terminal, which has to be closed for
+    // ours to see the end of the output.
+    drop(command);
+
     // What the scheduler measures to tell a step that is working from one that
     // is up and waiting.
     let _following = crate::run::idle::started(child.id());
     let group = ProcessGroup::new(child.id(), kill_on_drop);
-    let status = stream_child_output(child, cmd, sink).await?;
+    let status = stream_child_output(child, terminal, cmd, sink).await?;
     // Reaped normally: the pid is free to be reused, so stop tracking it.
     group.disarm();
 
@@ -819,6 +889,51 @@ pub async fn run_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    async fn printed(cmd: &str, tty: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut sink = LogSink::collecting(&mut lines);
+        let spawn = Spawn {
+            kill_on_drop: true,
+            tty,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            run_shell_command_opts(cmd, Path::new("."), &HashMap::new(), spawn, &mut sink),
+        )
+        .await
+        .expect("the command should finish")
+        .unwrap();
+        lines
+    }
+
+    /// `tty: true` is what a tool checking for a terminal sees, on both of its
+    /// outputs; its input is still empty, so asking a question can't hang.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_step_with_a_terminal_prints_to_one() {
+        let check = "[ -t 1 ] && [ -t 2 ] && echo terminal || echo pipe; \
+                     read answer || echo no keys; echo oops >&2";
+        assert_eq!(
+            printed(check, true).await,
+            vec!["terminal", "no keys", "oops"]
+        );
+        assert_eq!(
+            printed(check, false).await[..2],
+            ["pipe".to_string(), "no keys".to_string()]
+        );
+    }
+
+    /// Everything printed arrives, up to the last line before the exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn nothing_printed_to_a_terminal_is_lost() {
+        let cmd = "i=0; while [ $i -lt 5000 ]; do i=$((i+1)); echo \"line $i\"; done";
+        let lines = printed(cmd, true).await;
+        assert_eq!(lines.len(), 5000);
+        assert_eq!(lines.last().unwrap(), "line 5000");
+    }
 
     #[tokio::test]
     async fn run_shell_command_streams_lines_before_exit() {

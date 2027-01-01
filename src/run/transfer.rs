@@ -517,8 +517,14 @@ async fn login(
                 path.display().to_string().replace('\'', r"'\''")
             );
             sink.push(format!("$ {command}"));
-            registry::run_shell_command_opts(&command, root, &prepared.env_vars, false, sink)
-                .await?;
+            registry::run_shell_command_opts(
+                &command,
+                root,
+                &prepared.env_vars,
+                Default::default(),
+                sink,
+            )
+            .await?;
         }
         None => {
             let mut lines: Vec<String> = Vec::new();

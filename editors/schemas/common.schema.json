@@ -386,6 +386,11 @@
           "default": false,
           "description": "Run this step on its own: once its `needs` are met it also waits for every running step to finish, and nothing else starts until it is done. For a stage that wants the whole machine (a memory-hungry link, a benchmark, a shared port or lock). Background tasks keep running."
         },
+        "tty": {
+          "type": "boolean",
+          "default": false,
+          "description": "Give the command a terminal to print to, rather than a pipe, for a tool that leaves something out when it sees a pipe: `expo start` only prints its QR code to a terminal. It still can't read keys. Many tools swap plain lines for progress bars in a terminal, so leave it off otherwise. No effect on Windows."
+        },
         "kind": {
           "type": "string",
           "description": "The phase this step belongs to. Free-form and cosmetic (it labels the node on the graph) except for `push` and `pull`, which select the built-in registry action, and `release-push` and `release-pull`, which publish or fetch a versioned release (see `release`), and `assume_role`, which takes on an IAM role for the steps that need it (see `role`).",
